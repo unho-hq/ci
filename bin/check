@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 # Shared checks for every Unho repo.
-# Usage: check [--rapido]   (run from the repo root, next to check.conf)
+# Usage: check [--rapido | --base]   (run from the repo root, next to check.conf)
+#   (none)     integrated checks + rapido.* + completo.*
+#   --rapido   integrated checks + rapido.*
+#   --base     only base.*: the commands that need a Postgres. They get it in PRUEBAS_PG_URL:
+#              with UNHO_CI_POSTGRES=docker a throwaway one (bin/postgres-ci, removed at the end);
+#              otherwise the PRUEBAS_PG_URL or ~/.unho/pg-dev.url that is already there.
 # Exit codes: 0 all green · 1 the code is wrong · 2 the CI is misconfigured.
 set -uo pipefail
 
 AQUI="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODO=completo
-[ "${1:-}" = "--rapido" ] && MODO=rapido
+case "${1:-}" in
+  --rapido) MODO=rapido ;;
+  --base) MODO=base ;;
+esac
 CONF="${UNHO_CI_CONF:-check.conf}"
 
 if [ ! -f "$CONF" ]; then
@@ -19,7 +27,9 @@ leer() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONF" | head -
 nombres=()
 comandos=()
 
-for n in $(leer integrados); do
+integrados="$(leer integrados)"
+[ "$MODO" = base ] && integrados=""
+for n in $integrados; do
   if [ ! -f "$AQUI/checks/$n.sh" ]; then
     echo "✗ check.conf pide un check integrado que no existe: $n"
     exit 2
@@ -35,17 +45,53 @@ while IFS= read -r linea; do
   nombre="$(echo "${resto%%=*}" | tr -d '[:space:]')"
   cmd="$(echo "${resto#*=}" | sed 's/^[[:space:]]*//')"
   if [ "$tipo" = "completo" ] && [ "$MODO" = "rapido" ]; then continue; fi
+  if [ "$tipo" = "base" ] && [ "$MODO" != "base" ]; then continue; fi
+  if [ "$tipo" != "base" ] && [ "$MODO" = "base" ]; then continue; fi
   nombres+=("$nombre")
   comandos+=("$cmd")
-done < <(grep -E '^(rapido|completo)\.[a-z0-9-]+[[:space:]]*=' "$CONF")
+done < <(grep -E '^(rapido|completo|base)\.[a-z0-9-]+[[:space:]]*=' "$CONF")
 
 if [ "${#nombres[@]}" -eq 0 ]; then
-  echo "✗ check.conf no pide ningún check"
+  if [ "$MODO" = base ]; then
+    echo "✗ Se pidió --base y check.conf no tiene ninguna línea base.<nombre> = <comando>"
+  else
+    echo "✗ check.conf no pide ningún check"
+  fi
   exit 2
 fi
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+limpiar() {
+  [ -n "${UNHO_CI_PG_NOMBRE_PROPIO:-}" ] && UNHO_CI_PG_NOMBRE="$UNHO_CI_PG_NOMBRE_PROPIO" bash "$AQUI/bin/postgres-ci" parar
+  rm -rf "$TMP"
+}
+trap limpiar EXIT
+# A cancelled run (Ctrl+C, the runner stopping the job) still goes through limpiar.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [ "$MODO" = base ]; then
+  if [ "${UNHO_CI_POSTGRES:-}" = docker ]; then
+    UNHO_CI_PG_NOMBRE_PROPIO="${UNHO_CI_PG_NOMBRE:-unho-ci-pg-local-$$-$RANDOM}"
+    if ! salida="$(UNHO_CI_PG_NOMBRE="$UNHO_CI_PG_NOMBRE_PROPIO" bash "$AQUI/bin/postgres-ci" arrancar)"; then
+      echo "✗ No se pudo arrancar el Postgres de usar y tirar"
+      exit 2
+    fi
+    PRUEBAS_PG_URL="$(printf '%s\n' "$salida" | sed -n 's/^PRUEBAS_PG_URL=//p' | tail -1)"
+    export PRUEBAS_PG_URL
+    # The password only lives in this run, but it stays out of the logs anyway.
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+      clave="${PRUEBAS_PG_URL#postgres://postgres:}"
+      echo "::add-mask::${clave%%@*}"
+    fi
+  elif [ -n "${UNHO_CI_POSTGRES:-}" ]; then
+    echo "✗ UNHO_CI_POSTGRES solo entiende «docker» (es «$UNHO_CI_POSTGRES»)"
+    exit 2
+  elif [ -z "${PRUEBAS_PG_URL:-}" ] && [ ! -f "$HOME/.unho/pg-dev.url" ]; then
+    echo "✗ --base necesita un Postgres: PRUEBAS_PG_URL, ~/.unho/pg-dev.url o UNHO_CI_POSTGRES=docker"
+    exit 2
+  fi
+fi
 
 echo "Checks ($MODO): ${nombres[*]}"
 for i in "${!nombres[@]}"; do
