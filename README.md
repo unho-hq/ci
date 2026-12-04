@@ -18,7 +18,7 @@ Los checks corren **en paralelo**; un push nuevo a la misma rama cancela la ejec
 
 | Check | Falla si… |
 |---|---|
-| `sin-bom` | Un fichero de texto empieza con BOM o tiene caracteres de control |
+| `sin-bom` | Un fichero de texto empieza con BOM o tiene caracteres de control (dice cuál y en qué línea). Los binarios se saltan sin lista de extensiones: los que `.gitattributes` marca `binary` (o `-diff`), los que tienen un byte nulo en sus primeros 8000 bytes (la regla de git: `.wav`, `.png`, `.gz`, fuentes…) y los que no son UTF-8 (`.pdf`). Un solo proceso para todo el repo: menos de 1 s |
 | `sin-secretos` | Hay un `.env`, una clave o un certificado en git; un token con forma de secreto en el código (un ejemplo falso se marca con `unho-ci: ignorar`); o material de la referencia |
 | `env-example` | Un `.env.example` tiene valores |
 | `autoria` | Un commit de la rama nombra a Claude como autor |
@@ -40,6 +40,46 @@ completo.build = pnpm build
 ```
 
 Para probar un cambio de este repo en otro sin publicarlo: `UNHO_CI_LOCAL=C:/Dev/unho-hq/ci ./check.sh`.
+
+## Pruebas con base (Postgres en el CI)
+
+Las pruebas que necesitan Postgres leen `PRUEBAS_PG_URL` (o, en tu PC, `~/.unho/pg-dev.url`) y sin ella se saltan. En el CI no hay ninguna de las dos, así que se saltaban: un PR podía ponerse verde sin pasarlas. Ahora un repo puede pedir un **trabajo aparte, «con base»**, apagado de serie:
+
+- Corre en `pop-os` **después** de que el rápido (o el completo) esté en verde, así que el rápido no tarda más.
+- Arranca un **Postgres 17 de usar y tirar** solo para ese trabajo (`bin/postgres-ci`): contenedor `unho-ci-pg-<run>-<intento>` con la etiqueta `unho.ci=postgres`, un puerto libre de `127.0.0.1` que elige Docker, los datos en memoria (`tmpfs`, sin volumen), una clave al azar que solo vive en esa ejecución.
+- Corre los comandos `base.<nombre>` de `check.conf` con `PRUEBAS_PG_URL` apuntándole (`./check.sh --base`).
+- Lo **borra siempre** al acabar: al salir `check.sh` (también si falla o se cancela) y otra vez en un último paso `if: always()`. Si el runner muriera a medias, el contenedor se para y se borra solo a las 2 h.
+- Nunca toca otros contenedores, redes ni el demonio de Docker: solo el contenedor que crea, y antes de borrar comprueba su nombre y su etiqueta.
+
+**Encenderlo en un repo** (cuando la tag `v1` ya traiga esto; antes, el workflow no conoce la entrada y el CI del repo falla):
+
+```diff
+ # .github/workflows/ci.yml
+ jobs:
+   check:
+     uses: unho-hq/ci/.github/workflows/check.yml@v1
++    with:
++      postgres: true
+```
+
+```diff
+ # check.conf
++base.pruebas = npm test
+```
+
+Lo que se salta sin base sigue saltándose en el rápido; en «con base» corre todo (en `hub` y `core`, `npm test` entero). Sale como un check propio, «check / con base», para poder hacerlo obligatorio más adelante. Los repos que no lo piden lo ven como «saltado» y no cambia nada más.
+
+En tu PC: `./check.sh --base` usa tu `PRUEBAS_PG_URL` o `~/.unho/pg-dev.url`; con Docker, `UNHO_CI_POSTGRES=docker ./check.sh --base` se monta su propio Postgres y lo borra al acabar.
+
+Si el repo no usa el workflow reutilizable (Ops, `consola.yml`), basta un paso más en su propio trabajo:
+
+```yaml
+      - name: con base
+        env:
+          UNHO_CI_POSTGRES: docker
+          UNHO_CI_PG_NOMBRE: unho-ci-pg-${{ github.run_id }}-${{ github.run_attempt }}
+        run: bash ./check.sh --base
+```
 
 ## Las apps se ponen al día solas (`@unho/*`)
 
@@ -71,7 +111,8 @@ jobs:
 
 Es **público**: así cualquier repo privado lo baja y llama a su workflow sin claves. No tiene secretos, solo los checks. Su propio CI corre en las máquinas de GitHub, nunca en `pop-os`.
 
-- `bash tests/probar.sh`: 26 pruebas con repos de usar y tirar.
+- `bash tests/probar.sh`: 63 pruebas con repos de usar y tirar (las de Postgres, con un `docker` falso que apunta cada llamada).
+- El CI de este repo, además, arranca y borra un Postgres de verdad con Docker (en la máquina de GitHub) y comprueba que no queda ni contenedor ni volumen.
 - Publicar: PR → merge → mover la tag `v1` (y crear `v1.x.y`).
 
 **Pendiente (paso 6, con los paquetes):** la configuración compartida de Renovate.

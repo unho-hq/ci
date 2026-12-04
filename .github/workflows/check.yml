@@ -1,9 +1,17 @@
 # Reusable workflow: every repo calls it from its own ci.yml.
 # Pull request -> fast checks (they gate the merge). Push to main -> full checks (they gate production).
+# With `postgres: true`, a second job («con base») runs check.conf's base.* commands against a
+# throwaway Postgres 17 started on the runner for that job only (bin/postgres-ci), after the first
+# job is green, so the fast check never waits for it.
 name: check
 
 on:
   workflow_call:
+    inputs:
+      postgres:
+        description: Run check.conf's base.* commands in their own job («con base»), with a throwaway Postgres 17 in PRUEBAS_PG_URL
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -35,3 +43,41 @@ jobs:
         env:
           UNHO_CI_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}
         run: bash ./check.sh ${{ github.event_name == 'pull_request' && '--rapido' || '' }}
+
+  base:
+    name: con base
+    if: inputs.postgres
+    needs: check
+    runs-on: [self-hosted, pop-os]
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 15 || 45 }}
+    env:
+      # One container per job: unique per run and attempt, and only ever this one is touched.
+      UNHO_CI_PG_NOMBRE: unho-ci-pg-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        if: hashFiles('package.json') != ''
+        with:
+          node-version: 22
+      - name: pnpm
+        if: hashFiles('pnpm-lock.yaml') != ''
+        run: corepack enable && pnpm config set store-dir "$HOME/.cache/pnpm-store" && pnpm install --frozen-lockfile --prefer-offline
+      - name: npm
+        if: hashFiles('package-lock.json') != ''
+        run: npm ci --prefer-offline --no-audit --no-fund
+      - name: checks con base
+        env:
+          UNHO_CI_POSTGRES: docker
+        # check.sh starts the Postgres, runs base.* with PRUEBAS_PG_URL and removes it when it ends.
+        run: bash ./check.sh --base
+      - name: Borrar el Postgres de usar y tirar
+        # Safety net (cancelled or killed run): check.sh already removes it. Only our own container,
+        # by its name and its unho.ci=postgres label; it would also go by itself within 2 h.
+        if: always()
+        run: |
+          if [ "$(docker inspect -f '{{index .Config.Labels "unho.ci"}}' "$UNHO_CI_PG_NOMBRE" 2>/dev/null)" = postgres ]; then
+            docker rm -f -v "$UNHO_CI_PG_NOMBRE" >/dev/null || true
+            echo "Borrado $UNHO_CI_PG_NOMBRE."
+          else
+            echo "$UNHO_CI_PG_NOMBRE ya no está."
+          fi

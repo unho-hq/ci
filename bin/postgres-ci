@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# A throwaway Postgres 17 for the tests that need a database (the CI's «con base» job, or anyone
+# with Docker who runs `UNHO_CI_POSTGRES=docker ./check.sh --base`).
+#
+#   postgres-ci arrancar   starts it, waits until it answers and prints «PRUEBAS_PG_URL=<url>»
+#   postgres-ci parar      removes it (no data survives: it never had a volume)
+#
+# The container:
+#   - name UNHO_CI_PG_NOMBRE (must start with «unho-ci-pg-»; the CI uses the run id), label unho.ci=postgres;
+#   - a free port on 127.0.0.1 chosen by Docker (-p 127.0.0.1::5432), on Docker's default network;
+#   - its data in a tmpfs (no volume, nothing written to disk), fsync off: it is for tests only;
+#   - a random password that only lives in this run;
+#   - it ends and removes itself after UNHO_CI_PG_VIDA seconds (default 2 h) if nobody stops it.
+# It only ever touches the container it creates: never other containers, networks or the daemon.
+#
+# Exit codes: 0 done · 1 Postgres did not start · 2 misused (no docker, bad name, name taken).
+set -uo pipefail
+
+orden="${1:-}"
+nombre="${UNHO_CI_PG_NOMBRE:-}"
+imagen="${UNHO_CI_PG_IMAGEN:-postgres:17}"
+vida="${UNHO_CI_PG_VIDA:-7200}"
+espera="${UNHO_CI_PG_ESPERA:-90}"
+DOCKER="${UNHO_CI_DOCKER:-docker}"
+
+decir() { echo "$*" >&2; }
+
+if ! command -v "$DOCKER" >/dev/null 2>&1; then
+  decir "✗ No hay Docker en esta máquina: no se puede arrancar un Postgres de usar y tirar"
+  exit 2
+fi
+
+comprobar_nombre() {
+  if [ -z "$nombre" ]; then
+    decir "✗ Falta UNHO_CI_PG_NOMBRE (el nombre del contenedor)"
+    exit 2
+  fi
+  case "$nombre" in
+    unho-ci-pg-*) ;;
+    *) decir "✗ El nombre del contenedor tiene que empezar por «unho-ci-pg-» (es «$nombre»)"; exit 2 ;;
+  esac
+  if [[ ! "$nombre" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+    decir "✗ El nombre del contenedor tiene caracteres que Docker no acepta: «$nombre»"
+    exit 2
+  fi
+}
+
+# The label proves the container is one of ours before removing anything.
+es_nuestro() {
+  [ "$("$DOCKER" inspect -f '{{index .Config.Labels "unho.ci"}}' "$nombre" 2>/dev/null)" = postgres ]
+}
+
+borrar() {
+  "$DOCKER" rm -f -v "$nombre" >/dev/null 2>&1 || true
+}
+
+case "$orden" in
+  arrancar)
+    comprobar_nombre
+    if "$DOCKER" inspect "$nombre" >/dev/null 2>&1; then
+      decir "✗ Ya hay un contenedor llamado $nombre: no se toca"
+      exit 2
+    fi
+    clave="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+    decir "Arrancando $nombre ($imagen)..."
+    # The password goes in the environment (-e NAME), not on the command line.
+    # timeout is PID 1: after $vida seconds it stops Postgres (fast shutdown, then kill) and --rm
+    # removes the container, in case this run is killed before it can clean up.
+    if ! POSTGRES_PASSWORD="$clave" "$DOCKER" run -d --rm \
+      --name "$nombre" \
+      --label unho.ci=postgres \
+      -e POSTGRES_PASSWORD \
+      -p 127.0.0.1::5432 \
+      --tmpfs /var/lib/postgresql/data \
+      --entrypoint timeout \
+      "$imagen" -s INT -k 60 "$vida" \
+      docker-entrypoint.sh postgres -c fsync=off -c synchronous_commit=off -c full_page_writes=off >/dev/null; then
+      decir "✗ Docker no pudo arrancar el contenedor"
+      borrar
+      exit 1
+    fi
+    # pg_isready over TCP: the image's first-boot server listens on the socket only, so this
+    # answers when the real server is up.
+    listo=0
+    for _ in $(seq 1 "$espera"); do
+      if "$DOCKER" exec "$nombre" pg_isready -q -h 127.0.0.1 -p 5432 -U postgres >/dev/null 2>&1; then
+        listo=1
+        break
+      fi
+      if ! "$DOCKER" inspect "$nombre" >/dev/null 2>&1; then break; fi
+      sleep 1
+    done
+    if [ "$listo" != 1 ]; then
+      decir "✗ Postgres no contestó en $espera s. Lo último que dijo:"
+      "$DOCKER" logs --tail 40 "$nombre" >&2 2>&1 || true
+      borrar
+      exit 1
+    fi
+    puerto="$("$DOCKER" port "$nombre" 5432/tcp 2>/dev/null | head -1 | tr -d '\r')"
+    puerto="${puerto##*:}"
+    if [[ ! "$puerto" =~ ^[0-9]+$ ]]; then
+      decir "✗ No se sabe en qué puerto quedó Postgres"
+      borrar
+      exit 1
+    fi
+    decir "✓ Postgres listo en 127.0.0.1:$puerto ($nombre)"
+    echo "PRUEBAS_PG_URL=postgres://postgres:$clave@127.0.0.1:$puerto/postgres"
+    ;;
+  parar)
+    comprobar_nombre
+    if ! "$DOCKER" inspect "$nombre" >/dev/null 2>&1; then
+      decir "$nombre ya no está."
+      exit 0
+    fi
+    if ! es_nuestro; then
+      decir "✗ $nombre no lleva la etiqueta unho.ci=postgres: no es nuestro y no se toca"
+      exit 2
+    fi
+    borrar
+    if "$DOCKER" inspect "$nombre" >/dev/null 2>&1; then
+      decir "⚠ $nombre sigue ahí: se irá solo en $vida s como mucho"
+    else
+      decir "✓ $nombre borrado"
+    fi
+    ;;
+  *)
+    decir "Uso: postgres-ci arrancar|parar   (nombre en UNHO_CI_PG_NOMBRE)"
+    exit 2
+    ;;
+esac

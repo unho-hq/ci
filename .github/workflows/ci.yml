@@ -13,10 +13,22 @@ permissions:
 jobs:
   pruebas:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - run: git config --global user.email ci@example.com && git config --global user.name CI
       - run: UNHO_CI_BASE=origin/main bash bin/check
+      - name: Postgres de usar y tirar con Docker de verdad (lo que hace el trabajo «con base»)
+        run: |
+          set -euo pipefail
+          volumenes_antes="$(docker volume ls -q | wc -l)"
+          repo="$(mktemp -d)" && cd "$repo" && git init -q -b main
+          printf '%s\n' 'version = v1' \
+            'base.version = psql "$PRUEBAS_PG_URL" -tAc "SHOW server_version" | grep -q "^17\."' \
+            'base.esquema = psql "$PRUEBAS_PG_URL" -v ON_ERROR_STOP=1 -c "CREATE SCHEMA prueba; CREATE TABLE prueba.t (id serial PRIMARY KEY); DROP SCHEMA prueba CASCADE"' >check.conf
+          UNHO_CI_POSTGRES=docker UNHO_CI_PG_NOMBRE=unho-ci-pg-prueba-${{ github.run_id }} bash "$GITHUB_WORKSPACE/bin/check" --base
+          if docker ps -a --format '{{.Names}}' | grep -q '^unho-ci-pg-'; then echo "::error::queda un contenedor"; docker ps -a; exit 1; fi
+          if [ "$(docker volume ls -q | wc -l)" != "$volumenes_antes" ]; then echo "::error::ha dejado un volumen"; docker volume ls; exit 1; fi
+          echo "Sin contenedor ni volumen al acabar."
