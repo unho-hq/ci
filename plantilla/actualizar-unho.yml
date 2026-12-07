@@ -1,8 +1,11 @@
 # Copy to .github/workflows/actualizar-unho.yml in each app. Do not edit: comes from unho-hq/ci.
 # Every hour (and on demand from Actions) brings @unho/* to the newest version of the same major
 # on the repo's default branch (develop in apps, main in libraries), with the full CI, and builds
-# the new commit's image so Ops can put it in development.
+# the new commit's image so Ops can put it in development. It also starts the repo's CI on that
+# commit (its own push starts no workflow), so Ops can take it to production: that needs
+# `actions: write` here and `workflow_dispatch:` in ci.yml.
 # If the app lives in a folder (as Ops in consola/), add under `uses`:  with: { directorio: consola }
+# If its CI is not ci.yml (as Ops' consola.yml), add:  with: { ci: consola.yml }
 name: Actualizar @unho
 
 on:
@@ -12,6 +15,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   actualizar:
