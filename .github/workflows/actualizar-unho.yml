@@ -12,7 +12,9 @@
 #   The CI is started with workflow_dispatch (the one event a workflow's token may start), only if
 #   the branch still points to the pushed commit; it is a real run of the repo's CI, never a made-up
 #   green. If it cannot be started the job stays green and the summary says what the repo is missing.
-# - Red: leaves the branch unho/actualizar with the change and fails, so it shows in Actions.
+# - The branch moved while the job waited: rebases the update on top and retries the push
+#   (bin/subir-con-reintento); a conflict ends green without pushing, and the next run tries again.
+# - Red full CI: leaves the branch unho/actualizar with the change and fails, so it shows in Actions.
 #
 # GitHub (free plan) does not let workflows open PRs in this organisation, so the gate is the
 # full check run here before pushing, instead of a PR's CI.
@@ -86,22 +88,23 @@ jobs:
       - name: Subir a su rama
         id: subir
         if: steps.plan.outputs.cambios == 'true' && steps.check.outcome == 'success'
+        # If the branch moved while the job waited for the runner, the push is rejected: the script
+        # fetches it, rebases the update on top (only package.json and the lock change) and retries,
+        # up to 3 times. A rebase conflict or nothing left to push ends the job green with
+        # subido=false (no unho/actualizar branch); the next hourly run tries again.
+        # The gate stays honest: the full CI above ran before the rebase, so the next step starts the
+        # repo's real CI on the commit actually pushed, and Ops only takes commits whose CI is green.
         env:
           MENSAJE: ${{ steps.plan.outputs.mensaje }}
           RAMA: ${{ steps.rama.outputs.rama }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -u
-          git commit -q -m "$MENSAJE" -m "Automatic: same major, full CI green on pop-os."
-          git push origin "HEAD:$RAMA"
-          git push -q origin --delete unho/actualizar 2>/dev/null || true
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "### ✓ $MENSAJE" >> "$GITHUB_STEP_SUMMARY"
+          bash "$GITHUB_WORKSPACE/.unho-ci/bin/subir-con-reintento"
       - name: CI del commit subido
         # Its push starts no workflow (GitHub's rule): start the repo's CI on that commit, so Ops sees
         # a real CI run for it. Apps only; never fails the job (see bin/lanzar-ci).
-        if: steps.subir.outcome == 'success'
+        if: steps.subir.outputs.subido == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ steps.subir.outputs.commit }}
@@ -109,7 +112,8 @@ jobs:
           FLUJO: ${{ inputs.ci }}
         run: bash "$GITHUB_WORKSPACE/.unho-ci/bin/lanzar-ci"
       - name: Imagen del commit subido
-        if: steps.subir.outcome == 'success'
+        # The working tree is the commit actually pushed (rebased, if the branch had moved).
+        if: steps.subir.outputs.subido == 'true'
         env:
           REGISTRO: 127.0.0.1:5000
           COMMIT: ${{ steps.subir.outputs.commit }}
@@ -127,7 +131,8 @@ jobs:
           imagen="$(docker image inspect --format '{{index .RepoDigests 0}}' "$etiqueta")"
           echo "### Imagen: \`$imagen\`" >> "$GITHUB_STEP_SUMMARY"
       - name: Dejar la rama si el CI falla
-        if: failure() && steps.plan.outputs.cambios == 'true' && steps.subir.outcome != 'success'
+        # Only when the full CI itself failed: a failed install or push is not «the CI fails».
+        if: failure() && steps.check.outcome == 'failure'
         env:
           MENSAJE: ${{ steps.plan.outputs.mensaje }}
         run: |

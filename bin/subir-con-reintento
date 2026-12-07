@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Commits the @unho update that «Actualizar @unho» has just checked and pushes it to its branch.
+#
+# The job can wait a long time for the self-hosted runner and runs the full CI before pushing, so
+# the branch may have moved meanwhile and the push is rejected (non-fast-forward). Then this script
+# fetches the branch and puts the update on top of it (rebase; only package.json and the lock
+# change), and tries again, up to UNHO_CI_INTENTOS pushes (default 3).
+#
+#   - Rebase conflict (someone else already touched those lines, e.g. updated @unho themselves):
+#     abort, say so in the summary and exit 0. Nothing pushed, no unho/actualizar branch: the next
+#     hourly run starts again from the new branch.
+#   - Nothing left after the rebase (the branch already has the same change): exit 0 quietly.
+#   - Still rejected after every attempt (or a push that fails for another reason): exit 1, with
+#     what happened in the summary.
+#
+# The gate stays honest after a rebase: the full CI here ran on the branch as it was before, so
+# the rebased commit is not what it checked. The workflow then starts the repo's real CI on the
+# commit actually pushed (bin/lanzar-ci), and Ops only takes to production commits whose CI is
+# green. Libraries (no unho.yaml) publish by tags, from their own green CI.
+#
+# Environment:
+#   RAMA                 branch to push to (the repo's default branch)
+#   MENSAJE              commit message (from bin/actualizar-unho.mjs)
+#   UNHO_CI_INTENTOS     pushes to try (default 3)
+#   UNHO_CI_ESPERA       seconds to wait before retrying a push that failed with the branch
+#                        unchanged (default 5; tests use 0)
+#   GITHUB_OUTPUT        gets subido=true|false and, when pushed, commit=<sha pushed>
+#   GITHUB_STEP_SUMMARY  where the summary goes (optional)
+# The git identity must already be configured.
+set -uo pipefail
+
+rama="${RAMA:-}"
+mensaje="${MENSAJE:-}"
+intentos="${UNHO_CI_INTENTOS:-3}"
+espera="${UNHO_CI_ESPERA:-5}"
+
+resumen() { [ -n "${GITHUB_STEP_SUMMARY:-}" ] && printf '%s\n' "$@" >>"$GITHUB_STEP_SUMMARY"; return 0; }
+salida() { [ -n "${GITHUB_OUTPUT:-}" ] && printf '%s\n' "$@" >>"$GITHUB_OUTPUT"; return 0; }
+
+if [ -z "$rama" ] || [ -z "$mensaje" ]; then
+  echo "::error::Faltan RAMA o MENSAJE: es un fallo de unho-hq/ci (.github/workflows/actualizar-unho.yml)."
+  exit 2
+fi
+case "$intentos" in '' | *[!0-9]* | 0) intentos=3 ;; esac
+
+git add -u
+if git diff --cached --quiet; then
+  echo "No hay ningún cambio que subir."
+  salida subido=false
+  exit 0
+fi
+git commit -q -m "$mensaje" -m "Automatic: same major, full CI green on pop-os."
+
+remota="refs/remotes/origin/$rama"
+rebasado=""
+for ((i = 1; i <= intentos; i++)); do
+  if git push origin "HEAD:refs/heads/$rama"; then
+    git push -q origin --delete unho/actualizar 2>/dev/null || true
+    commit="$(git rev-parse HEAD)"
+    salida subido=true "commit=$commit"
+    resumen "### ✓ $mensaje"
+    if [ -n "$rebasado" ]; then
+      resumen "" \
+        "La rama \`$rama\` avanzó mientras este trabajo esperaba: el cambio se ha puesto encima de \`${rebasado:0:7}\` (rebase) y se ha subido como \`${commit:0:7}\`. El CI completo de aquí pasó sobre la rama de antes; el CI del repo vuelve a correr sobre este commit, y Ops solo lo lleva a producción si sale en verde."
+    fi
+    exit 0
+  fi
+  [ "$i" -lt "$intentos" ] || break
+
+  echo "El push a $rama no ha entrado (intento $i de $intentos): traigo la rama y lo vuelvo a probar."
+  if ! git fetch -q origin "+refs/heads/$rama:$remota"; then
+    sleep "$espera"
+    continue
+  fi
+  if git merge-base --is-ancestor "$remota" HEAD; then
+    # The branch did not move: the push failed for another reason (network, GitHub). Try again.
+    sleep "$espera"
+    continue
+  fi
+
+  base="$(git rev-parse "$remota")"
+  if ! git rebase -q --empty=drop "$remota"; then
+    git rebase --abort 2>/dev/null || true
+    echo "::notice title=No se ha subido el cambio de @unho::La rama ya cambió y no se pudo rebasar; la próxima vuelta lo intentará de nuevo."
+    resumen "### ↷ $mensaje: no se ha subido" "" \
+      "La rama ya cambió y no se pudo rebasar; la próxima vuelta lo intentará de nuevo." "" \
+      "\`$rama\` avanzó hasta \`${base:0:7}\` mientras este trabajo esperaba, y ese cambio toca las mismas líneas (quizá alguien ya ha puesto al día @unho). No se ha subido nada ni se ha dejado ninguna rama."
+    salida subido=false
+    exit 0
+  fi
+  if [ "$(git rev-parse HEAD)" = "$base" ] || git diff --quiet "$base" HEAD; then
+    echo "La rama $rama ya tiene este cambio: no hay nada que subir."
+    resumen "La rama \`$rama\` ya tiene este cambio (alguien lo subió mientras este trabajo esperaba): no hay nada que subir."
+    salida subido=false
+    exit 0
+  fi
+  rebasado="$base"
+done
+
+echo "::error title=No se ha podido subir el cambio de @unho::El push a $rama no ha entrado tras $intentos intentos."
+resumen "### ✗ $mensaje: no se ha podido subir" "" \
+  "El CI completo pasó, pero el push a \`$rama\` no ha entrado tras $intentos intentos (mira el log de «Subir a su rama»). La próxima vuelta lo intentará de nuevo."
+salida subido=false
+exit 1
