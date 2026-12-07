@@ -348,6 +348,88 @@ rm unho.yaml
 espera 0 "lanzar-ci: en una librería (sin unho.yaml) no hace nada" lanzar
 comprueba "ni llama a GitHub" test ! -e "$FALSO/curl.log"
 
+# Pushing the update to its branch, rebasing when the branch moved while the job waited
+# (bin/subir-con-reintento), against a local bare repo. «bot» is the job's checkout; «otro» is
+# someone pushing meanwhile.
+clon() { # $1 = name: a fresh clone of $ORIGEN on develop, as the job's checkout leaves it
+  rm -rf "${TMP:?}/$1"
+  git clone -q -b develop "$ORIGEN" "$TMP/$1" && cd "$TMP/$1" || return 1
+  git config user.email prueba@example.com && git config user.name Prueba
+}
+deps() { # $1 = @unho/ui version written in package.json (the update's change)
+  printf '{\n  "name": "app",\n  "dependencies": {\n    "@unho/ui": "%s",\n    "react": "19.0.0"\n  }\n}\n' "$1" >package.json
+}
+nuevo_origen() { # $1 = name: bare origin with develop holding package.json and README.md
+  ORIGEN="$TMP/$1.git"
+  git init -q --bare -b develop "$ORIGEN"
+  repo "$1-semilla"
+  deps 1.0.0 && echo "# app" >README.md
+  git add -A && git commit -q -m "feat: app"
+  git push -q "$ORIGEN" HEAD:develop
+}
+cabeza() { git --git-dir="$ORIGEN" rev-parse develop; }
+SALIDA_GH="$TMP/github_output_subir"
+subir() { # in the job's checkout, with the update already written
+  : >"$RESUMEN"
+  : >"$SALIDA_GH"
+  env RAMA=develop MENSAJE="chore(deps): update @unho/ui to 1.1.0" UNHO_CI_ESPERA=0 \
+    GITHUB_OUTPUT="$SALIDA_GH" GITHUB_STEP_SUMMARY="$RESUMEN" "$@" bash "$RAIZ/bin/subir-con-reintento"
+}
+
+nuevo_origen subir-ff
+git push -q "$ORIGEN" HEAD:refs/heads/unho/actualizar
+clon bot && deps 1.1.0
+espera 0 "subir: la rama no se ha movido, sube a la primera" subir
+comprueba "la rama apunta al commit subido y lo dice en commit=" bash -c 'grep -qx "subido=true" "$0" && grep -qx "commit=$1" "$0" && [ "$(git rev-parse HEAD)" = "$1" ]' "$SALIDA_GH" "$(cabeza)"
+comprueba "con el mensaje del cambio y @unho/ui 1.1.0" bash -c '[ "$(git --git-dir="$0" log -1 --format=%s develop)" = "chore(deps): update @unho/ui to 1.1.0" ] && git --git-dir="$0" show develop:package.json | grep -q "\"@unho/ui\": \"1.1.0\""' "$ORIGEN"
+comprueba "borra la rama unho/actualizar que quedara de antes" bash -c '! git --git-dir="$0" rev-parse -q --verify refs/heads/unho/actualizar >/dev/null' "$ORIGEN"
+comprueba "el resumen dice ✓ sin hablar de rebase" bash -c 'grep -q "^### ✓ chore(deps): update @unho/ui to 1.1.0$" "$0" && ! grep -q rebase "$0"' "$RESUMEN"
+
+nuevo_origen subir-avanza
+clon bot && deps 1.1.0
+clon otro && echo "otra cosa" >>README.md && git commit -q -am "docs: otra cosa" && git push -q origin develop
+OTRO="$(git rev-parse HEAD)"
+cd "$TMP/bot" || exit 1
+espera 0 "subir: la rama avanzó sin tocar lo mismo, rebasa y sube" subir
+comprueba "el commit subido va encima del de la otra persona" bash -c '[ "$(git --git-dir="$0" rev-parse develop^)" = "$1" ]' "$ORIGEN" "$OTRO"
+comprueba "lleva los dos cambios" bash -c 'git --git-dir="$0" show develop:package.json | grep -q "\"@unho/ui\": \"1.1.0\"" && git --git-dir="$0" show develop:README.md | grep -q "otra cosa"' "$ORIGEN"
+comprueba "commit= es el commit rebasado que hay en la rama, y la carpeta está en él (para la imagen)" bash -c 'grep -qx "commit=$1" "$0" && [ "$(git rev-parse HEAD)" = "$1" ] && git diff --quiet HEAD && grep -q "otra cosa" README.md' "$SALIDA_GH" "$(cabeza)"
+comprueba "el resumen dice que se rebasó y que el CI del repo vuelve a correr" bash -c 'grep -q "(rebase)" "$0" && grep -q "el CI del repo vuelve a correr sobre este commit" "$0"' "$RESUMEN"
+
+nuevo_origen subir-choque
+clon bot && deps 1.1.0
+clon otro && deps 1.0.1 && git commit -q -am "chore(deps): update @unho/ui to 1.0.1" && git push -q origin develop
+OTRO="$(git rev-parse HEAD)"
+cd "$TMP/bot" || exit 1
+espera 0 "subir: la rama avanzó tocando las mismas líneas, no sube y no falla" subir
+comprueba "la rama sigue en el commit de la otra persona" test "$(cabeza)" = "$OTRO"
+comprueba "no deja la rama unho/actualizar" bash -c '! git --git-dir="$0" rev-parse -q --verify refs/heads/unho/actualizar >/dev/null' "$ORIGEN"
+comprueba "subido=false, sin commit=" bash -c 'grep -qx "subido=false" "$0" && ! grep -q "^commit=" "$0"' "$SALIDA_GH"
+comprueba "el resumen lo dice claro" grep -q "La rama ya cambió y no se pudo rebasar; la próxima vuelta lo intentará de nuevo." "$RESUMEN"
+comprueba "no deja un rebase a medias" bash -c '! git rev-parse -q --verify REBASE_HEAD >/dev/null && [ ! -d .git/rebase-merge ] && [ ! -d .git/rebase-apply ]'
+
+nuevo_origen subir-igual
+clon bot && deps 1.1.0
+clon otro && deps 1.1.0 && git commit -q -am "chore(deps): update @unho/ui to 1.1.0 (a mano)" && git push -q origin develop
+OTRO="$(git rev-parse HEAD)"
+cd "$TMP/bot" || exit 1
+espera 0 "subir: tras el rebase no queda nada (ya estaba al día), acaba sin subir" subir
+comprueba "la rama no cambia" test "$(cabeza)" = "$OTRO"
+comprueba "subido=false y lo dice" bash -c 'grep -qx "subido=false" "$0" && grep -q "ya tiene este cambio" "$1"' "$SALIDA_GH" "$RESUMEN"
+
+nuevo_origen subir-roto
+clon bot && deps 1.1.0
+git remote set-url --push origin "$TMP/no-existe.git"
+espera 1 "subir: si el push no entra nunca, falla tras 3 intentos" subir
+comprueba "lo intenta 3 veces y lo dice en el resumen" bash -c '[ "$(grep -c "intento [12] de 3" "$0")" = 2 ] && grep -q "no ha entrado tras 3 intentos" "$1" && grep -qx "subido=false" "$2"' "$TMP/salida.log" "$RESUMEN" "$SALIDA_GH"
+
+# The workflow uses it: the image and the CI start only after a real push, and the unho/actualizar
+# branch is left only when the full CI itself failed.
+FLUJO_YML="$RAIZ/.github/workflows/actualizar-unho.yml"
+comprueba "el workflow sube con bin/subir-con-reintento" grep -q 'bin/subir-con-reintento"$' "$FLUJO_YML"
+comprueba "CI e imagen solo si subido == true" test "$(grep -c "if: steps.subir.outputs.subido == 'true'" "$FLUJO_YML")" = 2
+comprueba "la rama unho/actualizar solo si falla el CI completo" grep -q "if: failure() && steps.check.outcome == 'failure'$" "$FLUJO_YML"
+
 echo "1..$n"
 if [ "$fallos" -gt 0 ]; then
   echo "# $fallos fallos"
