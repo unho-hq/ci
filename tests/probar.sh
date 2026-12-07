@@ -294,6 +294,60 @@ espera 2 "postgres-ci arrancar no pisa un contenedor que ya existe" env UNHO_CI_
 espera 0 "postgres-ci parar de uno que ya no está no falla" env UNHO_CI_DOCKER="$FALSO/docker" UNHO_CI_PG_NOMBRE=unho-ci-pg-nada bash "$RAIZ/bin/postgres-ci" parar
 espera 2 "postgres-ci sin docker es CI mal montado" env UNHO_CI_DOCKER="$TMP/no-hay-docker" UNHO_CI_PG_NOMBRE=unho-ci-pg-x bash "$RAIZ/bin/postgres-ci" arrancar
 
+# Starting the repo's CI on the commit «Actualizar @unho» pushed (bin/lanzar-ci), with a fake curl
+# that writes down its arguments and its stdin (the token) and answers FALSO_CURL_CODIGO.
+cat >"$FALSO/curl" <<'FIN'
+#!/usr/bin/env bash
+# Fake curl for the tests: one argument per line in curl.log, stdin in curl-stdin.log.
+printf '%s\n' "$@" >"$FALSO/curl.log"
+cat >"$FALSO/curl-stdin.log"
+salida=""
+while [ $# -gt 0 ]; do [ "$1" = "-o" ] && salida="$2"; shift; done
+[ -n "$salida" ] && printf '%s' "${FALSO_CURL_CUERPO:-}" >"$salida"
+printf '%s' "${FALSO_CURL_CODIGO:-204}"
+exit "${FALSO_CURL_SALIDA:-0}"
+FIN
+chmod +x "$FALSO/curl"
+git init -q --bare "$TMP/origen-app.git"
+repo app
+echo "app: prueba" >unho.yaml && echo "FROM scratch" >Dockerfile
+git add -A && git commit -q -m "feat: app"
+git remote add origin "$TMP/origen-app.git" && git push -q origin HEAD:develop
+SHA_APP="$(git rev-parse HEAD)"
+RESUMEN="$TMP/resumen.md"
+lanzar() { # extra env as arguments: VAR=value ...
+  : >"$RESUMEN"
+  rm -f "$FALSO/curl.log" "$FALSO/curl-stdin.log"
+  env UNHO_CI_CURL="$FALSO/curl" GITHUB_STEP_SUMMARY="$RESUMEN" GITHUB_REPOSITORY=unho-hq/prueba \
+    GH_TOKEN=token-de-prueba RAMA=develop COMMIT="$SHA_APP" "$@" bash "$RAIZ/bin/lanzar-ci"
+}
+
+espera 0 "lanzar-ci: en la cabeza de la rama, lanza el CI" lanzar
+comprueba "lanza ci.yml en esa rama por workflow_dispatch" bash -c 'grep -qx "https://api.github.com/repos/unho-hq/prueba/actions/workflows/ci.yml/dispatches" "$0" && grep -qx "{\"ref\":\"develop\"}" "$0" && grep -qx POST "$0"' "$FALSO/curl.log"
+comprueba "el token va por la entrada, nunca en la orden" bash -c 'grep -q "Authorization: Bearer token-de-prueba" "$0" && ! grep -q token-de-prueba "$1"' "$FALSO/curl-stdin.log" "$FALSO/curl.log"
+comprueba "el resumen dice que el CI está lanzado" grep -q "CI lanzado en el commit subido" "$RESUMEN"
+espera 0 "lanzar-ci: otro workflow de CI con with: ci" lanzar FLUJO=consola.yml
+comprueba "lanza el que se le dice" grep -qx "https://api.github.com/repos/unho-hq/prueba/actions/workflows/consola.yml/dispatches" "$FALSO/curl.log"
+espera 0 "lanzar-ci: sin permiso (403) no falla el trabajo" lanzar FALSO_CURL_CODIGO=403 'FALSO_CURL_CUERPO={"message":"Resource not accessible by integration"}'
+comprueba "y avisa de que falta actions: write" bash -c 'grep -q "actions: write" "$0" && grep -q "no tiene CI" "$0" && grep -q "::warning" "$1"' "$RESUMEN" "$TMP/salida.log"
+espera 0 "lanzar-ci: ci.yml sin workflow_dispatch (422) no falla el trabajo" lanzar FALSO_CURL_CODIGO=422 'FALSO_CURL_CUERPO={"message":"Workflow does not have workflow_dispatch trigger"}'
+comprueba "y avisa de que falta workflow_dispatch en ci.yml" grep -q '`workflow_dispatch:` dentro de `on:` en `.github/workflows/ci.yml`' "$RESUMEN"
+espera 0 "lanzar-ci: sin ci.yml (404) no falla el trabajo" lanzar FALSO_CURL_CODIGO=404
+comprueba "y dice que no existe" grep -q 'No existe `.github/workflows/ci.yml`' "$RESUMEN"
+espera 0 "lanzar-ci: sin red no falla el trabajo" lanzar FALSO_CURL_CODIGO=000 FALSO_CURL_SALIDA=7
+comprueba "y lo dice" grep -q "GitHub no ha aceptado lanzar el CI (código 000" "$RESUMEN"
+git commit -q --allow-empty -m "chore: otro" && git push -q origin HEAD:develop
+espera 0 "lanzar-ci: si la rama ya va por otro commit, no lanza nada" lanzar
+comprueba "ni llama a GitHub, y lo dice" bash -c '[ ! -e "$0" ] && grep -q "ya va por" "$1"' "$FALSO/curl.log" "$RESUMEN"
+SHA_APP="$(git rev-parse HEAD)"
+espera 0 "lanzar-ci: un nombre de workflow raro no llama a GitHub" lanzar FLUJO=../ci.yml
+comprueba "y avisa" bash -c '[ ! -e "$0" ] && grep -q "no es válido" "$1"' "$FALSO/curl.log" "$RESUMEN"
+espera 0 "lanzar-ci: sin poder leer la rama no llama a GitHub" lanzar RAMA=no-existe
+comprueba "y avisa" bash -c '[ ! -e "$0" ] && grep -q "No se ha podido leer" "$1"' "$FALSO/curl.log" "$RESUMEN"
+rm unho.yaml
+espera 0 "lanzar-ci: en una librería (sin unho.yaml) no hace nada" lanzar
+comprueba "ni llama a GitHub" test ! -e "$FALSO/curl.log"
+
 echo "1..$n"
 if [ "$fallos" -gt 0 ]; then
   echo "# $fallos fallos"

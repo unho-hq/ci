@@ -1,10 +1,13 @@
 # Copy to .github/workflows/ci.yml in each repo. Do not edit: comes from unho-hq/ci.
+# workflow_dispatch: «Actualizar @unho» starts it on the commit it pushes (its push starts no
+# workflow); it runs the same full check as a push.
 name: CI
 
 on:
   pull_request:
   push:
     branches: [main, develop]
+  workflow_dispatch:
 
 permissions:
   contents: read

@@ -87,9 +87,17 @@ Si el repo no usa el workflow reutilizable (Ops, `consola.yml`), basta un paso m
 
 1. `bin/actualizar-unho.mjs` mira en el registro de casa si hay una `@unho/core` o `@unho/ui` más nueva **de la misma versión mayor** (la promesa de la 1.x: nada rompe). Una 2.0 no se aplica nunca sola: solo avisa.
 2. Si la hay: cambia `package.json` y el lock, y pasa el **CI completo**.
-3. Todo verde → commit `chore(deps): update @unho/ui to 1.1.0` directo a la rama principal del repo (`develop` en las apps, que va a desarrollo; `main` en las librerías) y, si es una app, su imagen. Algo rojo → no toca nada; deja la rama `unho/actualizar` con el cambio y el workflow en rojo.
+3. Todo verde → commit `chore(deps): update @unho/ui to 1.1.0` directo a la rama principal del repo (`develop` en las apps, que va a desarrollo; `main` en las librerías) y, si es una app, **lanza su CI sobre ese commit** y construye su imagen. Algo rojo → no toca nada; deja la rama `unho/actualizar` con el cambio y el workflow en rojo.
 
 GitHub (plan gratuito) no deja que los workflows abran PR en la organización, así que la puerta es el CI completo antes de subir, en lugar del CI de un PR. Ningún token extra: solo el del propio workflow.
+
+**Por qué lanza el CI.** Un push hecho con el token del workflow no arranca ningún otro workflow (regla de GitHub), así que el commit subido se quedaba sin ninguna ejecución de CI y Ops se negaba a llevarlo a producción («Ese commit de develop no tiene CI»). Ahora `bin/lanzar-ci` lanza el `ci.yml` del repo en esa rama con `workflow_dispatch` (el único evento que ese token sí puede arrancar): es un CI de verdad, con los mismos trabajos que un push (el completo y, si lo tiene, «con base»), nunca un verde inventado. Antes mira que la rama siga en ese commit: si alguien subió algo mientras tanto, ese commit nuevo ya lleva su CI y no lanza nada. Si no puede lanzarlo, el workflow sigue en verde y su resumen dice qué le falta al repo.
+
+Lo que necesita cada app (ya está en `plantilla/`):
+
+- `.github/workflows/actualizar-unho.yml` con `permissions: { contents: write, actions: write }`. Un workflow reutilizable no puede tener más permisos que quien lo llama: sin `actions: write`, «Actualizar @unho» ni arranca.
+- `.github/workflows/ci.yml` con `workflow_dispatch:` en `on:`.
+- Si su CI no es `ci.yml` (Ops: `consola.yml`), se dice en la llamada: `with: { ci: consola.yml }`.
 
 ## La imagen de cada app
 
@@ -111,7 +119,7 @@ jobs:
 
 Es **público**: así cualquier repo privado lo baja y llama a su workflow sin claves. No tiene secretos, solo los checks. Su propio CI corre en las máquinas de GitHub, nunca en `pop-os`.
 
-- `bash tests/probar.sh`: 63 pruebas con repos de usar y tirar (las de Postgres, con un `docker` falso que apunta cada llamada).
+- `bash tests/probar.sh`: 85 pruebas con repos de usar y tirar (las de Postgres, con un `docker` falso que apunta cada llamada).
 - El CI de este repo, además, arranca y borra un Postgres de verdad con Docker (en la máquina de GitHub) y comprueba que no queda ni contenedor ni volumen.
 - Publicar: PR → merge → mover la tag `v1` (y crear `v1.x.y`).
 

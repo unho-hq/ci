@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Runs the repo's CI on the commit «Actualizar @unho» has just pushed, by dispatching its CI
+# workflow (workflow_dispatch) on that branch.
+#
+# Why: a push made with the workflow's own token (GITHUB_TOKEN) starts no other workflow (GitHub's
+# rule; workflow_dispatch is the exception). Without this the pushed commit has no CI run at all,
+# and Ops refuses to take it to production («Ese commit de develop no tiene CI»). The run it starts
+# is a real CI run of that commit (same jobs as a push), never a green made up here.
+#
+# Only for apps (unho.yaml and Dockerfile in the current folder, the same test as their image).
+# It first checks that the branch still points to the pushed commit: if someone pushed meanwhile,
+# that newer commit has its own CI and this one is skipped.
+#
+# It never fails the job: if it cannot start the CI it says why in the run's summary (in Spanish,
+# with what the repo is missing) and exits 0. The commit is already pushed and its image built.
+#
+# Environment:
+#   RAMA                 branch the commit was pushed to (develop in apps, main in Laboratorio)
+#   COMMIT               the pushed commit (full sha)
+#   FLUJO                the CI workflow file in .github/workflows (default ci.yml)
+#   GH_TOKEN             the workflow's token; needs «actions: write»
+#   GITHUB_REPOSITORY    owner/name
+#   GITHUB_API_URL       default https://api.github.com
+#   GITHUB_SERVER_URL    default https://github.com
+#   GITHUB_STEP_SUMMARY  where the summary goes (optional)
+#   UNHO_CI_CURL         curl to use (tests)
+set -uo pipefail
+
+rama="${RAMA:-}"
+commit="${COMMIT:-}"
+flujo="${FLUJO:-ci.yml}"
+repo="${GITHUB_REPOSITORY:-}"
+api="${GITHUB_API_URL:-https://api.github.com}"
+web="${GITHUB_SERVER_URL:-https://github.com}"
+CURL="${UNHO_CI_CURL:-curl}"
+
+resumen() { [ -n "${GITHUB_STEP_SUMMARY:-}" ] && printf '%s\n' "$@" >>"$GITHUB_STEP_SUMMARY"; return 0; }
+
+# A clear warning (annotation + summary) and exit 0: the job stays green.
+sin_ci() {
+  local motivo="$1" arreglo="$2"
+  echo "::warning title=Sin CI en el commit subido::$motivo"
+  resumen "" \
+    "### ⚠ El commit subido no tiene CI" \
+    "" \
+    "$motivo" \
+    "" \
+    "**Qué falta:** $arreglo" \
+    "" \
+    "Mientras tanto, Ops no lo lleva a producción («no tiene CI»). Para lanzarlo a mano: Actions › CI › Run workflow, rama \`$rama\`."
+  exit 0
+}
+
+if [ ! -f unho.yaml ] || [ ! -f Dockerfile ]; then
+  echo "Sin unho.yaml o Dockerfile: no es una app, no se lanza su CI."
+  exit 0
+fi
+
+if [ -z "$rama" ] || [ -z "$commit" ] || [ -z "$repo" ] || [ -z "${GH_TOKEN:-}" ]; then
+  sin_ci "Faltan datos para lanzar el CI (RAMA, COMMIT, GITHUB_REPOSITORY o GH_TOKEN)." \
+    "es un fallo de unho-hq/ci (\`.github/workflows/actualizar-unho.yml\`): avisa para arreglarlo."
+fi
+case "$flujo" in
+  */* | .* | *..*) sin_ci "El nombre del workflow de CI no es válido: «$flujo»." "en el \`with: { ci: … }\` de \`.github/workflows/actualizar-unho.yml\`, el nombre de un fichero de \`.github/workflows\` (por ejemplo \`ci.yml\`)." ;;
+  *.yml | *.yaml) ;;
+  *) sin_ci "El nombre del workflow de CI no es válido: «$flujo»." "en el \`with: { ci: … }\` de \`.github/workflows/actualizar-unho.yml\`, el nombre de un fichero de \`.github/workflows\` (por ejemplo \`ci.yml\`)." ;;
+esac
+
+# Still the head of the branch? (someone may have pushed meanwhile)
+if ! cabeza="$(git ls-remote --heads origin "refs/heads/$rama" 2>/dev/null | cut -f1)"; then cabeza=""; fi
+if [ -z "$cabeza" ]; then
+  sin_ci "No se ha podido leer a qué commit apunta la rama \`$rama\`." "nada en el repo: suele ser un fallo de red momentáneo. Lánzalo a mano."
+fi
+if [ "$cabeza" != "$commit" ]; then
+  echo "La rama $rama ya va por ${cabeza:0:7}: ese commit tiene su propio CI. No se lanza el de ${commit:0:7}."
+  resumen "" "La rama \`$rama\` ya va por \`${cabeza:0:7}\` (alguien subió algo mientras tanto): ese commit lleva su propio CI, así que no se lanza el de \`${commit:0:7}\`."
+  exit 0
+fi
+
+respuesta="$(mktemp)"
+errores="$(mktemp)"
+trap 'rm -f "$respuesta" "$errores"' EXIT
+# The token goes through stdin (curl -K -), never on the command line.
+codigo="$(printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" |
+  "$CURL" -sS -K - -o "$respuesta" -w '%{http_code}' -X POST \
+    -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" \
+    "$api/repos/$repo/actions/workflows/$flujo/dispatches" \
+    -d "{\"ref\":\"$rama\"}" 2>"$errores")" || codigo="${codigo:-000}"
+# What GitHub (or curl) said, on one short line, for the warnings.
+dijo() { cat "$respuesta" "$errores" | tr '\n' ' ' | head -c 300; }
+
+case "$codigo" in
+  204 | 200)
+    echo "CI lanzado: $flujo en $rama (${commit:0:7})."
+    resumen "" "### ▶ CI lanzado en el commit subido" "" \
+      "\`$flujo\` corre en \`$rama\` sobre \`${commit:0:7}\` (lanzado por este workflow, porque su push no arranca otros): [ver ejecuciones]($web/$repo/actions/workflows/$flujo?query=event%3Aworkflow_dispatch). Cuando acabe en verde, Ops ya puede llevar este commit a producción."
+    exit 0 ;;
+  403)
+    sin_ci "GitHub no deja a este workflow lanzar el CI (403: $(dijo))." \
+      "el permiso \`actions: write\` en \`permissions:\` de \`.github/workflows/actualizar-unho.yml\` (junto a \`contents: write\`). Cópialo de \`unho-hq/ci/plantilla/actualizar-unho.yml\`." ;;
+  404)
+    sin_ci "No existe \`.github/workflows/$flujo\` en la rama \`$rama\` (404)." \
+      "el workflow de CI del repo. Si se llama de otra forma, dilo con \`with: { ci: <fichero> }\` en \`.github/workflows/actualizar-unho.yml\`." ;;
+  422)
+    sin_ci "\`.github/workflows/$flujo\` no se puede lanzar a mano (422: $(dijo))." \
+      "\`workflow_dispatch:\` dentro de \`on:\` en \`.github/workflows/$flujo\` (cópialo de \`unho-hq/ci/plantilla/ci.yml\`)." ;;
+  *)
+    sin_ci "GitHub no ha aceptado lanzar el CI (código $codigo: $(dijo))." \
+      "nada en el repo si es un fallo momentáneo de GitHub o de red. Lánzalo a mano." ;;
+esac

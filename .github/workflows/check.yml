@@ -1,5 +1,7 @@
 # Reusable workflow: every repo calls it from its own ci.yml.
-# Pull request -> fast checks (they gate the merge). Push to main -> full checks (they gate production).
+# Pull request -> fast checks (they gate the merge). Push to main or develop -> full checks (they
+# gate production). A manual run (workflow_dispatch, which «Actualizar @unho» starts on the commit it
+# pushes) is the same as a push: full checks on the branch's head.
 # With `postgres: true`, a second job («con base») runs check.conf's base.* commands against a
 # throwaway Postgres 17 started on the runner for that job only (bin/postgres-ci), after the first
 # job is green, so the fast check never waits for it.
