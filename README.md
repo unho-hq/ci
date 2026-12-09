@@ -14,7 +14,31 @@ Los checks corren **en paralelo**; un push nuevo a la misma rama cancela la ejec
 
 **Llevar a producción no repite el completo (desde v1.10.0).** Ops lleva `develop` a producción poniendo `main` en ese mismo commit, que ya pasó el completo (y «con base», si lo usa) en `develop`. En un push a `main`, el primer paso (`bin/verde-de-develop.mjs`) busca con el token del propio workflow una ejecución del mismo `ci.yml`, en `develop`, de ese commit, por push o lanzada a mano (nunca un PR: ese es el rápido), en verde y con el trabajo «completo» (y «con base») en verde. Si la encuentra, «completo» y «con base» acaban en verde en segundos sin volver a correr, y su resumen dice **«✓ Verde de develop, no se repite»** con el enlace a esa ejecución. Si no hay, no está en verde o no se puede leer, corre entero como siempre y el resumen dice por qué. Nunca convierte un rojo en verde: solo pasa el verde de `develop`. Para correrlo siempre: `with: { reutilizar: false }`.
 
-Para leer las ejecuciones, el `ci.yml` del repo tiene que dar **`actions: read`** (además de `contents: read`; la plantilla ya lo trae). `check.yml` no pide permisos a propósito: un workflow reutilizable no puede pedir más de lo que le da quien lo llama (el CI ni arrancaría), así que hereda los del `ci.yml`. Sin `actions: read`, todo sigue como antes y el resumen dice qué añadir. Las librerías (sin `develop`) corren entero sin más.
+**Fusionar un PR no repite su rápido (desde v1.12.0).** Tras un merge squash, el commit nuevo de `develop` suele ser exactamente el código que ya pasó el rápido (y «con base») en su PR. En un push a `develop`, el paso `bin/verde-del-pr.mjs` busca con el token del workflow:
+
+1. el PR fusionado en `develop` cuyo commit de fusión es este (`GET /commits/{sha}/pulls`);
+2. el árbol de git de este commit;
+3. las ejecuciones en verde del mismo `ci.yml` para la cabeza de ese PR, la más nueva primero;
+4. en ellas, el trabajo «rápido» (y «con base») en verde **cuyo registro dice que probó ese mismo árbol**.
+
+Por qué el registro: el CI de un PR no corre sobre la rama, sino sobre la fusión de prueba que hace GitHub con `develop` en ese momento. Así que «la cabeza del PR tiene el mismo árbol» no basta. Desde v1.12.0 cada trabajo escribe en su registro `unho-ci-arbol=<árbol>`, en un paso justo después del checkout y antes de que corra nada del repo. Solo cuenta la primera línea de cada registro.
+
+Si lo encuentra:
+
+- «completo» corre solo los checks integrados y los `completo.*` (`./check.sh --sin-rapido`). Los integrados siguen: `autoria` mira el commit nuevo, no solo el código.
+- «con base» acaba en verde en segundos.
+- Los dos dicen **«✓ Verde del PR #N, no se repite»** con el enlace.
+
+Corre entero, como antes, si:
+
+- es un push directo o lo subió «Actualizar @unho»;
+- `develop` cambió entre el CI del PR y la fusión;
+- el CI del PR es anterior a 1.12.0 (su registro no dice el árbol);
+- faltan permisos o GitHub no contesta.
+
+En todos esos casos el resumen dice por qué. Nunca convierte un rojo en verde. `reutilizar: false` también lo apaga.
+
+**Permisos.** Para leer las ejecuciones y sus registros, el `ci.yml` del repo tiene que dar **`actions: read`**; para encontrar el PR de un commit, **`pull-requests: read`** (además de `contents: read`; la plantilla ya los trae). `check.yml` no pide permisos a propósito: un workflow reutilizable no puede pedir más de lo que le da quien lo llama (el CI ni arrancaría), así que hereda los del `ci.yml`. Sin ellos, todo sigue como antes y el resumen dice qué añadir. Las librerías (sin `develop`) corren entero sin más.
 
 **Códigos de salida:** 0 todo verde · 1 el código tiene algo que arreglar · 2 el CI está mal montado.
 
@@ -130,11 +154,30 @@ Las mismas capas que corrieron en desarrollo, con `unho.app` y `unho.commit` com
 
 Es seguro porque **nada del entorno se hornea al construir**: `subir-imagen` no pasa ningún `--build-arg`, los `Dockerfile` de las apps no tienen `ARG`, y el entorno y la versión (`APP_ENTORNO`, `APP_VERSION`) los pone Ops al arrancar. Una app que algún día hornee algo que dependa de la rama tiene que llamar al workflow con `reutilizar: false` (o, mejor, leerlo al arrancar).
 
-Tras fusionar un PR a `develop` (squash) la imagen se sigue construyendo: el commit fusionado es nuevo, y reutilizar la del PR exigiría saber qué PR era (leer los PR con permisos que hoy no se dan, o fiarse del «(#N)» del mensaje), cambiar su `unho.commit` a un commit del que no salió, y a menudo la del PR aún no está cuando se fusiona.
+**El mismo código no se construye dos veces (desde v1.12.0).** Cada imagen construida desde el `Dockerfile` lleva además la etiqueta `unho.arbol`: el árbol de git de lo que se construyó de verdad. En un PR es la fusión de prueba de GitHub, no solo la rama. Solo se pone si la carpeta de la app está limpia en git (nada cambiado, suelto ni ignorado). Así lo que entra en la construcción es exactamente ese árbol.
+
+Tras un merge squash, el commit nuevo de `develop` suele tener el mismo árbol que la imagen de su PR. Entonces la imagen de `develop` es:
+
+```dockerfile
+FROM <registro>/<app>@<digest de la imagen con ese árbol>
+LABEL unho.commit="<este commit>" unho.rama="<esta rama>"
+```
+
+Las mismas capas y el mismo `ENV`, con `unho.app` y `unho.arbol` como estaban, y su commit y su rama. Ops la ve como una imagen más de `develop`, con `<commit>-develop` y `<commit>` como siempre.
+
+Cómo la busca:
+
+- en esta máquina (`docker image ls` por `unho.app` y `unho.arbol`), porque todas las imágenes de la app se construyen en ella;
+- tiene que estar en el registro con ese digest;
+- y, una vez bajada, decir la misma app y el mismo árbol.
+
+No usa la API de GitHub ni pide permisos: lo que la hace segura es el árbol, no de qué PR venga. Si no hay ninguna, no se baja o algo no cuadra, se construye entera y el registro del trabajo dice por qué. `reutilizar: false` también lo apaga. Vale para cualquier rama (también un PR que vuelve a un código ya construido); en `main` primero se mira la de `develop` del mismo commit, como antes.
+
+En pop-os buscar en la lista de imágenes tarda unos 6 s (hay más de 1 100). Construir la de `develop` con caché tardaba 35–60 s, casi todo en el constructor antiguo de Docker buscando su caché (ver «Medidas» más abajo).
 
 `actualizar-unho` construye la imagen del commit que sube con el mismo script. Ninguno de los dos borra nada del registro.
 
-**Una subida a la vez por app y commit (desde v1.11.0).** «Mirar el registro, construir, subir» no es atómico: con dos runners en `pop-os`, dos trabajos del mismo commit a la vez (la imagen de `actualizar-unho` y la del CI que lanza, o `develop` y `main` de una promoción) construían y subían los dos, y pisaban `<commit>-<rama>` (que se escribe una vez) o se peleaban por `<commit>`. Ahora `subir-imagen` coge un cerrojo (`flock`) en `/tmp/unho-ci-imagen-<app>-<commit>.lock`, que comparten todos los runners de la máquina, antes de mirar el registro, y lo suelta al acabar (también si el trabajo muere). El segundo espera (lo dice en su registro y en el resumen), vuelve a mirar y da la imagen que ya está, sin construir. Si espera más de 25 minutos, falla sin construir nada. Sin `flock` en la máquina, construye igual y lo dice. Los ficheros del cerrojo no se borran (borrarlos abre otra carrera); son de 0 bytes y `/tmp` se vacía al reiniciar.
+**Una subida a la vez por app y commit (desde v1.11.0).** «Mirar el registro, construir, subir» no es atómico: con dos runners en `pop-os`, dos trabajos del mismo commit a la vez (la imagen de `actualizar-unho` y la del CI que lanza, o `develop` y `main` de una promoción) construían y subían los dos, y pisaban `<commit>-<rama>` (que se escribe una vez) o se peleaban por `<commit>`. Ahora `subir-imagen` coge un cerrojo (`flock`) en `/tmp/unho-ci-imagen-<app>-<árbol>.lock` (desde v1.12.0 por árbol de git; `<commit>` si no se sabe el árbol), que comparten todos los runners de la máquina, antes de mirar el registro, y lo suelta al acabar (también si el trabajo muere). El segundo espera (lo dice en su registro y en el resumen), vuelve a mirar y da la imagen que ya está, sin construir. Por árbol, un `develop` que empieza mientras aún se construye la imagen de su PR la espera y la reutiliza. Si espera más de 25 minutos, falla sin construir nada. Sin `flock` en la máquina, construye igual y lo dice. Los ficheros del cerrojo no se borran (borrarlos abre otra carrera); son de 0 bytes y `/tmp` se vacía al reiniciar.
 
 Por lo mismo, el `check` ya no hace `pnpm config set store-dir` (escribía el fichero de configuración global, compartido por todos los runners): el almacén de pnpm se da con la variable `npm_config_store_dir`.
 
@@ -148,13 +191,29 @@ jobs:
       directorio: consola
 ```
 
+## Medidas (09-12-2026, últimas 10 ejecuciones por app)
+
+Mediana / máximo, en segundos. «Cola» es lo que el trabajo espera a que el único runner de `pop-os` quede libre; «trabajo» es lo que tarda.
+
+| App, push a `develop` | CI: cola + trabajo | «con base»: cola + trabajo | Imagen: cola + trabajo (construir y subir) | Imagen lista |
+|---|---|---|---|---|
+| hub | 70/400 + 21/27 | 93/635 + 40/48 | 31/437 + 59/68 (52/60) | 82 / 503 |
+| personal | 102/820 + 15/17 | — | 85/1022 + 44/63 (37/55) | 130 / 1086 |
+| web | 19/77 + 27/29 | — | 30/755 + 20/29 (13/21) | 59 / 785 |
+| plantilla | 32/597 + 14/16 | — | 61/1125 + 30/63 (24/57) | 87 / 1189 |
+
+- **La cola manda.** El trabajo de verdad no pasa de 70 s; las colas llegan a 17 min cuando sale una `@unho/ui` y todas las apps se ponen al día a la vez en un solo runner.
+- **«Imagen» no espera al CI.** Los dos workflows arrancan con el mismo push; solo se esperan porque comparten runner.
+- **Construir con caché tarda 35–60 s, y no debería.** `pop-os` usa el constructor antiguo de Docker: no está instalado `docker-buildx`, así que no hay BuildKit, ni caché de npm en el `Dockerfile` (`RUN --mount=type=cache`, que hoy rompería la construcción). Con todo en caché, el primer `COPY` tarda ~37 s: busca su capa entre más de 1 100 imágenes que nunca se borran. Los `Dockerfile` de las apps ya copian el lock antes que el código, así que no hay que tocarlos.
+- **Ops pone la imagen** de 30 a 80 s después de que esté lista: el vigilante pasa cada 60 s, y luego copia, arranca y comprueba la salud.
+
 ## Este repo
 
 Es **público**: así cualquier repo privado lo baja y llama a su workflow sin claves. No tiene secretos, solo los checks. Su propio CI corre en las máquinas de GitHub, nunca en `pop-os`.
 
-- `bash tests/probar.sh`: 229 pruebas (222 donde no hay `flock`, como Git Bash en Windows) con repos de usar y tirar (las de Postgres y las de la imagen, con un `docker`, un `curl` y un registro falsos que apuntan cada llamada; las de «verde de develop», con un GitHub falso que apunta cada petición).
+- `bash tests/probar.sh`: 304 pruebas (297 donde no hay `flock`, como Git Bash en Windows) con repos de usar y tirar (las de Postgres y las de la imagen, con un `docker`, un `curl` y un registro falsos que apuntan cada llamada; las de «verde de develop» y «verde del PR», con un GitHub falso que apunta cada petición).
 - El CI de este repo, además, arranca y borra un Postgres de verdad con Docker (en la máquina de GitHub) y comprueba que no queda ni contenedor ni volumen.
-- Y construye y sube imágenes de `develop` y de `main` del mismo commit a un registro de verdad (`registry:2`, en la máquina de GitHub) con `bin/subir-imagen`, y comprueba que `main` no esconde la de `develop`, que la de `main` reutiliza las capas de la de `develop` con `unho.rama=main`, el mismo `unho.commit` y el mismo `ENV`, y que un commit que solo llega a `main` se construye entero.
+- Y construye y sube imágenes de `develop` y de `main` del mismo commit a un registro de verdad (`registry:2`, en la máquina de GitHub) con `bin/subir-imagen`, y comprueba que `main` no esconde la de `develop`, que la de `main` reutiliza las capas de la de `develop` con `unho.rama=main`, el mismo `unho.commit` y el mismo `ENV`, y que un commit que solo llega a `main` se construye entero. También, que tras un squash `develop` reutiliza la imagen del PR del mismo árbol (mismas capas y `ENV`, con su `unho.commit` y `unho.rama`).
 - Publicar: PR → merge → mover la tag `v1` (y crear `v1.x.y`).
 
 **Pendiente (paso 6, con los paquetes):** la configuración compartida de Renovate.

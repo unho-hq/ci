@@ -3,6 +3,9 @@
 # workflow); it runs the same full check as a push.
 # actions: read lets a push to main see develop's green run of that very commit (what Ops' «Llevar a
 # producción» pushes) and not run the full check again; without it, main runs it entirely.
+# pull-requests: read (with actions: read) lets a push to develop find the pull request it was merged
+# from and, if its fast check (and «con base») passed on the very same code, not run those again;
+# without it, develop runs the full check entirely.
 name: CI
 
 on:
@@ -14,6 +17,7 @@ on:
 permissions:
   contents: read
   actions: read
+  pull-requests: read
 
 jobs:
   check:

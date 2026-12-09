@@ -43,13 +43,13 @@ jobs:
           docker run -d --rm --name registro-prueba -p 127.0.0.1:5000:5000 registry:2 >/dev/null
           trap 'docker rm -f registro-prueba >/dev/null 2>&1 || true' EXIT
           for _ in $(seq 1 30); do curl -sf http://127.0.0.1:5000/v2/ >/dev/null && break; sleep 1; done
-          app="$(mktemp -d)" && cd "$app" && git init -q -b main
+          out="$(mktemp -d)" app="$(mktemp -d)" && cd "$app" && git init -q -b main
           printf 'app: prueba\n' >unho.yaml
           # Like the apps' Dockerfiles: a default APP_ENTORNO baked in (Ops gives the real one at start).
           printf 'FROM scratch\nENV APP_ENTORNO=produccion\nCOPY unho.yaml /unho.yaml\n' >Dockerfile
           git add -A && git commit -q -m "feat: app"
           export COMMIT="$(git rev-parse HEAD)"
-          subir() { RAMA="$1" GITHUB_OUTPUT="$1-$2.out" GITHUB_STEP_SUMMARY="$1-$2.md" bash "$GITHUB_WORKSPACE/bin/subir-imagen"; }
+          subir() { RAMA="$1" GITHUB_OUTPUT="$out/${1//\//-}-$2.out" GITHUB_STEP_SUMMARY="$out/${1//\//-}-$2.md" bash "$GITHUB_WORKSPACE/bin/subir-imagen"; }
           subir develop 1
           subir main 1
           subir develop 2
@@ -71,18 +71,18 @@ jobs:
           dev="$(digest "$COMMIT-develop")" main="$(digest "$COMMIT-main")"
           fallo() { echo "::error::$1"; exit 1; }
           [ -n "$dev" ] && [ -n "$main" ] && [ "$dev" != "$main" ] || fallo "faltan las etiquetas por rama o son la misma imagen"
-          [ "$(salida develop-1.out)" = "$dev" ] || fallo "la salida de develop no es el digest que sirve el registro"
-          [ "$(salida main-1.out)" = "$main" ] || fallo "la salida de main no es el digest que sirve el registro"
-          [ "$(salida develop-2.out)" = "$dev" ] || fallo "volver a lanzar develop ha cambiado su imagen"
-          grep -q "Ya estaba en el registro" develop-2.md || fallo "volver a lanzar develop ha vuelto a construir"
+          [ "$(salida "$out/develop-1.out")" = "$dev" ] || fallo "la salida de develop no es el digest que sirve el registro"
+          [ "$(salida "$out/main-1.out")" = "$main" ] || fallo "la salida de main no es el digest que sirve el registro"
+          [ "$(salida "$out/develop-2.out")" = "$dev" ] || fallo "volver a lanzar develop ha cambiado su imagen"
+          grep -q "Ya estaba en el registro" "$out/develop-2.md" || fallo "volver a lanzar develop ha vuelto a construir"
           [ "$(digest "$COMMIT")" = "$main" ] || fallo "<commit> no es la imagen de main"
           [ "$(etiqueta "$COMMIT-develop" unho.rama)" = develop ] && [ "$(etiqueta "$COMMIT-main" unho.rama)" = main ] && [ "$(etiqueta "$COMMIT" unho.rama)" = main ] || fallo "las etiquetas unho.rama no cuadran"
           [ "$(docker image inspect --format '{{index .RepoDigests 0}}' "127.0.0.1:5000/prueba:$COMMIT-develop")" = "127.0.0.1:5000/prueba@$dev" ] || fallo "docker y el registro no dan el mismo digest"
           echo "main no esconde la imagen de develop del mismo commit: $dev (develop) y $main (main)."
 
           # main reused develop's image instead of building it again.
-          cat main-1.md
-          grep -q "Reutiliza la imagen de develop" main-1.md || fallo "main ha vuelto a construir la imagen en lugar de reutilizar la de develop"
+          cat "$out/main-1.md"
+          grep -q "Reutiliza la imagen de develop" "$out/main-1.md" || fallo "main ha vuelto a construir la imagen en lugar de reutilizar la de develop"
           capas_dev="$(capas "$COMMIT-develop")"
           [ -n "$capas_dev" ] && [ "$capas_dev" != "[]" ] && [ "$(capas "$COMMIT-main")" = "$capas_dev" ] || fallo "main no tiene las mismas capas que develop"
           [ "$(etiqueta "$COMMIT-main" unho.commit)" = "$COMMIT" ] && [ "$(etiqueta "$COMMIT-main" unho.app)" = prueba ] || fallo "main ha perdido unho.commit o unho.app"
@@ -92,13 +92,14 @@ jobs:
           echo "main reutiliza las capas de develop ($capas_dev) con unho.rama=main y unho.commit=$COMMIT."
 
           # A commit that only reaches main: no develop image, so it is built from the Dockerfile.
-          git commit -q --allow-empty -m "fix: solo en main"
+          printf 'solo en main\n' >main.txt && printf 'FROM scratch\nENV APP_ENTORNO=produccion\nCOPY unho.yaml main.txt /\n' >Dockerfile
+          git add -A && git commit -q -m "fix: solo en main"
           export COMMIT="$(git rev-parse HEAD)"
           subir main 2
-          cat main-2.md
-          grep -q "Construida entera: no había imagen de \`develop\`" main-2.md || fallo "sin imagen de develop, main no dice que la construye entera"
+          cat "$out/main-2.md"
+          grep -q "Construida entera: no había imagen de \`develop\`" "$out/main-2.md" || fallo "sin imagen de develop, main no dice que la construye entera"
           [ "$(etiqueta "$COMMIT-main" unho.rama)" = main ] && [ "$(etiqueta "$COMMIT-main" unho.commit)" = "$COMMIT" ] || fallo "la de main construida entera no tiene sus etiquetas"
-          [ "$(salida main-2.out)" = "$(digest "$COMMIT-main")" ] && [ "$(digest "$COMMIT")" = "$(digest "$COMMIT-main")" ] || fallo "la de main construida entera no da su digest o no está en <commit>"
+          [ "$(salida "$out/main-2.out")" = "$(digest "$COMMIT-main")" ] && [ "$(digest "$COMMIT")" = "$(digest "$COMMIT-main")" ] || fallo "la de main construida entera no da su digest o no está en <commit>"
           echo "Sin imagen de develop, main la construye entera."
 
           # Two jobs of the same commit at once (two runners on one machine): the lock lets one build;
@@ -113,6 +114,27 @@ jobs:
           wait "$pa" || fallo "el primero de los dos a la vez ha fallado"
           wait "$pb" || fallo "el segundo de los dos a la vez ha fallado"
           d="$(digest "$COMMIT-develop")"
-          [ -n "$d" ] && [ "$(salida develop-a.out)" = "$d" ] && [ "$(salida develop-b.out)" = "$d" ] || fallo "los dos a la vez no dan la imagen que hay en el registro"
-          [ "$(cat develop-a.md develop-b.md | grep -c "Ya estaba en el registro")" = 1 ] || fallo "los dos a la vez han construido (o ninguno)"
+          [ -n "$d" ] && [ "$(salida "$out/develop-a.out")" = "$d" ] && [ "$(salida "$out/develop-b.out")" = "$d" ] || fallo "los dos a la vez no dan la imagen que hay en el registro"
+          [ "$(cat "$out/develop-a.md" "$out/develop-b.md" | grep -c "Ya estaba en el registro")" = 1 ] || fallo "los dos a la vez han construido (o ninguno)"
           echo "Dos a la vez: una sola construcción, los dos dan $d."
+
+          # The same code is never built twice: a pull request's image, then develop's squash merge of it
+          # (another commit, the same git tree) is that image plus its own unho.commit and unho.rama.
+          printf 'rama\n' >rama.txt && printf 'FROM scratch\nENV APP_ENTORNO=produccion\nCOPY unho.yaml rama.txt /\n' >Dockerfile
+          git add -A && git commit -q -m "feat: la rama"
+          export COMMIT="$(git rev-parse HEAD)"
+          arbol="$(git rev-parse 'HEAD^{tree}')"
+          pr="$COMMIT"
+          subir feat/rama 1
+          git commit -q --allow-empty -m "feat: la rama (#1)"
+          export COMMIT="$(git rev-parse HEAD)"
+          subir develop 3
+          cat "$out/develop-3.md"
+          grep -q "Reutiliza una imagen del mismo código" "$out/develop-3.md" || fallo "develop ha vuelto a construir el mismo código que el PR"
+          [ "$(etiqueta "$pr-feat-rama" unho.arbol)" = "$arbol" ] || fallo "la del PR no lleva unho.arbol con el árbol de git"
+          [ "$(capas "$COMMIT-develop")" = "$(capas "$pr-feat-rama")" ] || fallo "develop no tiene las mismas capas que la del PR"
+          [ "$(etiqueta "$COMMIT-develop" unho.commit)" = "$COMMIT" ] && [ "$(etiqueta "$COMMIT-develop" unho.rama)" = develop ] && [ "$(etiqueta "$COMMIT-develop" unho.arbol)" = "$arbol" ] && [ "$(etiqueta "$COMMIT-develop" unho.app)" = prueba ] || fallo "develop no lleva sus etiquetas (unho.commit, unho.rama, unho.arbol, unho.app)"
+          [ "$(etiqueta "$pr-feat-rama" unho.commit)" = "$pr" ] && [ "$(etiqueta "$pr-feat-rama" unho.rama)" = feat/rama ] || fallo "la del PR ha cambiado"
+          [ "$(configuracion "$COMMIT-develop" | jq -c .Env)" = "$(configuracion "$pr-feat-rama" | jq -c .Env)" ] || fallo "develop no tiene el mismo ENV que la del PR"
+          [ "$(salida "$out/develop-3.out")" = "$(digest "$COMMIT-develop")" ] && [ "$(digest "$COMMIT")" = "$(digest "$COMMIT-develop")" ] || fallo "develop no da su digest o no está en <commit>"
+          echo "develop reutiliza la imagen del PR del mismo código ($arbol): $(capas "$COMMIT-develop")."

@@ -3,6 +3,8 @@
 # Each app calls it on push to develop and main and on every pull request. Ops deploys the image by
 # its digest. Every build keeps its own tag <commit>-<rama> (bin/subir-imagen). On main, the image of
 # a commit develop already built is develop's one plus the label unho.rama=main, not a new build.
+# On every branch, code already built (the same git tree, label unho.arbol: a pull request's image
+# after its squash merge into develop) is that image plus this commit and branch, not a new build.
 name: imagen
 
 on:
@@ -13,7 +15,7 @@ on:
         type: string
         default: "."
       reutilizar:
-        description: On main, make the image from develop's image of the same commit (plus LABEL unho.rama=main) instead of building it again
+        description: Make the image from an image of the same code (develop's of the same commit on main; any of the same git tree) plus its labels, instead of building it again
         type: boolean
         default: true
     outputs:

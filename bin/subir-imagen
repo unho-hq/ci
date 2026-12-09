@@ -33,6 +33,23 @@
 # --build-arg is passed, and Ops gives the entorno and the version (APP_ENTORNO, APP_VERSION) when it
 # starts the app.
 #
+# The same code is never built twice (since 1.12.0). Every image built from the Dockerfile carries
+# the label unho.arbol: the git tree of what was really built (HEAD^{tree} of the checkout, so for a
+# pull request the merge GitHub tests, not only the branch), and only when the checkout is clean
+# (nothing modified, untracked or ignored in the app's folder: what goes into the build is exactly
+# that tree). After a squash merge, develop's new commit usually has the very tree its pull request's
+# image was built from: then the image is
+#   FROM <registro>/<app>@<digest of that image>
+#   LABEL unho.commit=<this commit> unho.rama=<this branch>
+# the same layers, unho.app and unho.arbol as they were, with this commit and branch. It is found on
+# this machine (docker image ls by the labels unho.app and unho.arbol; every build of the app runs on
+# it), must be in the registry by that digest and must say the same app and tree once pulled; anything
+# else builds from the Dockerfile. No GitHub API and no permission: what makes it safe is the tree,
+# not which pull request it came from. One job at a time per app and tree (the lock below), so a
+# develop job that starts while its pull request's image is still being built waits for it and reuses
+# it. main first tries develop's image of the same commit (above), then this. Same reason it is safe:
+# nothing of the environment is baked in, and the same tree is the same build context.
+#
 # Exit codes: 0 pushed (or already there), 1 build, push or registry failed, 2 misconfigured.
 #
 # Environment:
@@ -42,9 +59,10 @@
 #   UNHO_CI_REGISTRO_URL   the registry's HTTP address (default http://$REGISTRO)
 #   GITHUB_OUTPUT          gets imagen=<registro>/<app>@sha256:… and etiqueta=<registro>/<app>:<tag>
 #   GITHUB_STEP_SUMMARY    where the summary goes (optional)
-#   UNHO_CI_REUTILIZAR     «no»: main always builds from the Dockerfile (default: reuse develop's)
-#   UNHO_CI_CERROJOS       folder of the per app+commit lock files (default /tmp, shared by all runners)
-#   UNHO_CI_CERROJO_ESPERA seconds to wait for another job of the same commit (default 1500)
+#   UNHO_CI_REUTILIZAR     «no»: always build from the Dockerfile (default: reuse develop's image on
+#                          main, and an image of the same tree on every branch)
+#   UNHO_CI_CERROJOS       folder of the per app+tree lock files (default /tmp, shared by all runners)
+#   UNHO_CI_CERROJO_ESPERA seconds to wait for another job of the same code (default 1500)
 #   UNHO_CI_DOCKER, UNHO_CI_CURL, UNHO_CI_FLOCK   docker, curl and flock to use (tests)
 # Runs in the app's folder (unho.yaml and Dockerfile).
 set -uo pipefail
@@ -72,23 +90,33 @@ tag_rama="$commit-$sufijo"
 ref_rama="$registro/$app:$tag_rama"
 ref_comun="$registro/$app:$commit"
 
-# One job at a time per app and commit on this machine (all its runners), from the first look at the
-# registry to the last push: «look, build, push» is not atomic, and two jobs of the same commit at
-# once (two runners; actualizar-unho's image and the imagen job of the CI it starts; develop and main
-# of a promotion) would both build and push, overwriting the «written once» <commit>-<rama> and
-# racing on <commit>. The second one waits, then looks again and finds the image already there.
+# The git tree being built (see the header), only when the checkout is exactly that tree: nothing
+# modified, untracked or ignored in this folder (actions/checkout cleans the workspace).
+arbol=""
+if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ] && [ -z "$(git status --porcelain --ignored -- . 2>/dev/null)" ]; then
+  arbol="$(git rev-parse 'HEAD^{tree}' 2>/dev/null)"
+  [[ "$arbol" =~ ^[0-9a-f]{40}$ ]] || arbol=""
+fi
+
+# One job at a time per app and tree (per app and commit when the tree is not known) on this machine
+# (all its runners), from the first look at the registry to the last push: «look, build, push» is
+# not atomic, and two jobs of the same code at once (two runners; actualizar-unho's image and the
+# imagen job of the CI it starts; develop and main of a promotion; a pull request's image and
+# develop's image of its squash merge) would both build and push, overwriting the «written once»
+# <commit>-<rama> and racing on <commit>. The second one waits, then looks again and finds the image
+# (or an image of the same tree) already there.
 # flock on a file in a folder every runner user shares (/tmp): the kernel lets go of the lock when
 # the job ends, even if it is killed. The file is never deleted (deleting a lock file is racy).
-cerrojo="${UNHO_CI_CERROJOS:-/tmp}/unho-ci-imagen-$app-$commit.lock"
+cerrojo="${UNHO_CI_CERROJOS:-/tmp}/unho-ci-imagen-$app-${arbol:-$commit}.lock"
 if ! command -v "${UNHO_CI_FLOCK:-flock}" >/dev/null 2>&1; then
   echo "Sin flock en esta máquina: no se espera a otras subidas de la misma imagen." >&2
 elif ! { (umask 000 && : >>"$cerrojo") 2>/dev/null; exec 9<"$cerrojo"; } 2>/dev/null; then
   echo "No se puede abrir $cerrojo: no se espera a otras subidas de la misma imagen." >&2
 elif ! "${UNHO_CI_FLOCK:-flock}" -n 9; then
-  echo "Otra subida de $app ${commit:0:7} está en marcha en esta máquina: se espera a que acabe."
+  echo "Otra subida de $app con este mismo código (${commit:0:7}) está en marcha en esta máquina: se espera a que acabe."
   "${UNHO_CI_FLOCK:-flock}" -w "${UNHO_CI_CERROJO_ESPERA:-1500}" 9 ||
-    mal "Otra subida de la imagen de este commit lleva demasiado en marcha en esta máquina: no se construye nada." 1
-  resumen "Esperó a otra subida de la imagen de este commit en esta máquina."
+    mal "Otra subida de la imagen de este mismo código lleva demasiado en marcha en esta máquina: no se construye nada." 1
+  resumen "Esperó a otra subida de la imagen de este mismo código en esta máquina."
 fi
 # Docker never gets the lock's descriptor (a helper it leaves behind must not keep the lock).
 docker_() { "$DOCKER" "$@" 9<&-; }
@@ -167,12 +195,43 @@ reutilizar_develop() {
   de_develop="${base#*@}"
 }
 
+# Any branch: an image of this app built from this very tree, plus this commit and branch (see the
+# header). 0 done (that image in $de_arbol); 1 none usable, why in $por_que_arbol.
+de_arbol="" de_arbol_rama="" de_arbol_commit="" por_que_arbol=""
+reutilizar_arbol() {
+  local ids id ref valor
+  if [ "${UNHO_CI_REUTILIZAR:-si}" = no ]; then por_que_arbol="se ha pedido construirla siempre (\`reutilizar: false\`)."; return 1; fi
+  if [ -z "$arbol" ]; then por_que_arbol="no se sabe qué código exacto entra (la carpeta no está limpia en git)."; return 1; fi
+  # Newest first, each image once (one line per tag); a few are plenty.
+  ids="$(docker_ image ls --filter "label=unho.app=$app" --filter "label=unho.arbol=$arbol" --format '{{.ID}}' 2>/dev/null | awk 'NF && !visto[$0]++' | head -5)"
+  if [ -z "$ids" ]; then por_que_arbol="no había ninguna imagen de este mismo código (árbol \`${arbol:0:7}\`)."; return 1; fi
+  por_que_arbol="había una imagen de este mismo código, pero no se ha podido usar (no está en el registro, no se baja o sus etiquetas no cuadran)."
+  for id in $ids; do
+    ref="$(docker_ image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$id" 2>/dev/null | grep -m1 -x "$registro/$app@sha256:[0-9a-f]\{64\}")" || continue
+    existe "${ref#*@}" || continue
+    docker_ pull -q "$ref" >/dev/null || continue
+    [ "$(etiqueta "$ref" unho.app)" = "$app" ] && [ "$(etiqueta "$ref" unho.arbol)" = "$arbol" ] || continue
+    # A Dockerfile LABEL value in double quotes: \, " and $ escaped (a branch name may hold " or $).
+    valor="$(printf '%s' "$rama" | sed 's/[\\"$]/\\&/g')"
+    printf 'FROM %s\nLABEL unho.commit="%s" unho.rama="%s"\n' "$ref" "$commit" "$valor" | docker_ build -t "$ref_rama" - || continue
+    [ "$(etiqueta "$ref_rama" unho.app)" = "$app" ] && [ "$(etiqueta "$ref_rama" unho.arbol)" = "$arbol" ] &&
+      [ "$(etiqueta "$ref_rama" unho.commit)" = "$commit" ] && [ "$(etiqueta "$ref_rama" unho.rama)" = "$rama" ] || continue
+    de_arbol="$ref" de_arbol_rama="$(etiqueta "$ref" unho.rama)" de_arbol_commit="$(etiqueta "$ref" unho.commit)"
+    return 0
+  done
+  return 1
+}
+
 if [ "$rama" = main ] && reutilizar_develop; then
   echo "Reutiliza la imagen de develop: $registro/$app@$de_develop (+ LABEL unho.rama=main)."
+elif reutilizar_arbol; then
+  echo "Reutiliza una imagen del mismo código (árbol $arbol): $de_arbol, de $de_arbol_rama (+ LABEL unho.commit y unho.rama)."
 else
   [ -n "$por_que" ] && echo "Se construye entera: $por_que"
+  [ -n "$por_que_arbol" ] && echo "No reutiliza otra imagen: $por_que_arbol"
   # --network host: npm reaches the home registry on Tailscale while building.
-  docker_ build --network host --label "unho.app=$app" --label "unho.commit=$commit" --label "unho.rama=$rama" -t "$ref_rama" . ||
+  docker_ build --network host --label "unho.app=$app" --label "unho.commit=$commit" --label "unho.rama=$rama" \
+    ${arbol:+--label "unho.arbol=$arbol"} -t "$ref_rama" . ||
     mal "La imagen no se ha podido construir." 1
 fi
 if [ "$comun" = si ]; then
@@ -181,12 +240,17 @@ fi
 docker_ push -q "$ref_rama" || mal "No se ha podido subir $app:$tag_rama al registro." 1
 
 existe "$tag_rama" && [ -n "$digest" ] || mal "Subida, pero el registro no devuelve $app:$tag_rama con su digest." 1
-if [ -n "$de_develop" ]; then
-  terminar "**Reutiliza la imagen de develop** \`$registro/$app@$de_develop\` (\`$app:$commit-develop\`): las mismas capas que se probaron en desarrollo, más la etiqueta \`unho.rama=main\`; no se ha vuelto a construir. Etiquetas: \`$app:$tag_rama\` y \`$app:$commit\`."
-elif [ "$comun" = si ]; then
-  terminar "Etiquetas: \`$app:$tag_rama\` y \`$app:$commit\`.${por_que:+ Construida entera: $por_que}"
+if [ "$comun" = si ]; then
+  etiquetas="Etiquetas: \`$app:$tag_rama\` y \`$app:$commit\`."
 elif [ "$rama" = develop ]; then
-  terminar "Etiqueta: \`$app:$tag_rama\`. \`$app:$commit\` se queda como estaba: es la imagen de main de ese commit."
+  etiquetas="Etiqueta: \`$app:$tag_rama\`. \`$app:$commit\` se queda como estaba: es la imagen de main de ese commit."
 else
-  terminar "Etiqueta: \`$app:$tag_rama\`. \`$app:$commit\` se queda como estaba: ese commit ya tenía imagen."
+  etiquetas="Etiqueta: \`$app:$tag_rama\`. \`$app:$commit\` se queda como estaba: ese commit ya tenía imagen."
+fi
+if [ -n "$de_develop" ]; then
+  terminar "**Reutiliza la imagen de develop** \`$registro/$app@$de_develop\` (\`$app:$commit-develop\`): las mismas capas que se probaron en desarrollo, más la etiqueta \`unho.rama=main\`; no se ha vuelto a construir. $etiquetas"
+elif [ -n "$de_arbol" ]; then
+  terminar "**Reutiliza una imagen del mismo código** \`$de_arbol\` (de \`$de_arbol_rama\`, commit \`${de_arbol_commit:0:7}\`): el mismo árbol de ficheros (\`${arbol:0:7}\`), las mismas capas; solo cambian \`unho.commit\` y \`unho.rama\`. No se ha vuelto a construir. $etiquetas"
+else
+  terminar "$etiquetas${por_que:+ Construida entera: $por_que}"
 fi
