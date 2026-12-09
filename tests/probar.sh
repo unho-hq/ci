@@ -978,6 +978,7 @@ comprueba "los scripts se bajan para main y develop" test "$(grep -c "if: github
 comprueba "el check y «con base» solo se saltan con un origen" bash -c 'grep -q "^        if: steps.verde.outputs.origen == .*$" "$0" && [ "$(grep -c "if: steps.verde.outputs.origen == ..\( &&\|$\)" "$0")" = 6 ] && [ "$(grep -c "if: needs.check.outputs.base_hecha == ..\( &&\|$\)" "$0")" = 6 ]' "$CHECK_YML"
 comprueba "con el verde del PR corre --sin-rapido; si no, el completo" grep -q "run: bash ./check.sh \${{ github.event_name == 'pull_request' && '--rapido' || (steps.pr.outputs.origen != '' && '--sin-rapido' || '') }}" "$CHECK_YML"
 comprueba "los dos trabajos escriben su árbol justo tras su checkout" bash -c '[ "$(grep -c "echo \"unho-ci-arbol=\$(git rev-parse '"'"'HEAD^{tree}'"'"')\"" "$0")" = 2 ] && [ "$(grep -A4 "uses: actions/checkout@v5$" "$0" | grep -c "name: Árbol probado")" = 2 ]' "$CHECK_YML"
+comprueba "check.yml e imagen.yml bajan los scripts de la versión que se les da (de serie, v1)" bash -c 'for f in "$0" "$1"; do grep -q "^          ref: \${{ inputs.version }}$" "$f" && grep -A3 "^      version:$" "$f" | grep -q "default: v1$" && ! grep -q "^          ref: v1$" "$f" || exit 1; done' "$CHECK_YML" "$IMAGEN_YML"
 comprueba "la plantilla de ci.yml da actions: read y pull-requests: read" bash -c 'grep -q "^  contents: read$" "$0" && grep -q "^  actions: read$" "$0" && grep -q "^  pull-requests: read$" "$0"' "$RAIZ/plantilla/ci.yml"
 
 # Every ${{ … }} is still whole once YAML has read the file (v1.12.0: a « #» cut one and no app's CI

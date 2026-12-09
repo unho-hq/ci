@@ -18,6 +18,10 @@ on:
         description: Make the image from an image of the same code (develop's of the same commit on main; any of the same git tree) plus its labels, instead of building it again
         type: boolean
         default: true
+      version:
+        description: Tag of unho-hq/ci whose bin/subir-imagen this run uses. Keep v1; a caller pinned to a fixed tag (e.g. imagen.yml@v1.12.1, to try a release before v1 moves) gives the same tag here
+        type: string
+        default: v1
     outputs:
       imagen:
         description: The pushed image, pinned by digest (registro/app@sha256:…)
@@ -38,7 +42,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: unho-hq/ci
-          ref: v1
+          ref: ${{ inputs.version }}
           path: .unho-ci
       - name: Construir y subir
         id: subir
