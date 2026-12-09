@@ -1,6 +1,8 @@
 # Copy to .github/workflows/ci.yml in each repo. Do not edit: comes from unho-hq/ci.
 # workflow_dispatch: «Actualizar @unho» starts it on the commit it pushes (its push starts no
 # workflow); it runs the same full check as a push.
+# actions: read lets a push to main see develop's green run of that very commit (what Ops' «Llevar a
+# producción» pushes) and not run the full check again; without it, main runs it entirely.
 name: CI
 
 on:
@@ -11,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   check:

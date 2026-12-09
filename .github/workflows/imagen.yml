@@ -1,7 +1,8 @@
 # Reusable workflow: builds the app's image on our runner and pushes it to the home registry
 # (map §8.1 «construye en el CI y ejecuta en el servidor», D15 everything at home).
 # Each app calls it on push to develop and main and on every pull request. Ops deploys the image by
-# its digest. Every build keeps its own tag <commit>-<rama> (bin/subir-imagen).
+# its digest. Every build keeps its own tag <commit>-<rama> (bin/subir-imagen). On main, the image of
+# a commit develop already built is develop's one plus the label unho.rama=main, not a new build.
 name: imagen
 
 on:
@@ -11,6 +12,10 @@ on:
         description: Folder with the app's unho.yaml and Dockerfile, when it is not the repo root (e.g. consola)
         type: string
         default: "."
+      reutilizar:
+        description: On main, make the image from develop's image of the same commit (plus LABEL unho.rama=main) instead of building it again
+        type: boolean
+        default: true
     outputs:
       imagen:
         description: The pushed image, pinned by digest (registro/app@sha256:…)
@@ -39,6 +44,7 @@ jobs:
           REGISTRO: 127.0.0.1:5000
           COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
           RAMA: ${{ github.head_ref || github.ref_name }}
+          UNHO_CI_REUTILIZAR: ${{ inputs.reutilizar && 'si' || 'no' }}
         working-directory: ${{ inputs.directorio }}
         # On a pull request the image is the branch's own commit (not GitHub's merge commit), so Ops
         # can offer it as a preview. Tags <commit>-<rama> (never overwritten) and <commit> (the old

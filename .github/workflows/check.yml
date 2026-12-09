@@ -5,6 +5,14 @@
 # With `postgres: true`, a second job («con base») runs check.conf's base.* commands against a
 # throwaway Postgres 17 started on the runner for that job only (bin/postgres-ci), after the first
 # job is green, so the fast check never waits for it.
+# A push to main of a commit that already passed the full check (and «con base») on develop does not
+# run it again: Ops takes develop to production by moving main to that very commit. Each job ends
+# green in seconds and says which develop run the green comes from (bin/verde-de-develop.mjs). Not
+# found, not green or not readable: it runs entirely, as before.
+#
+# Permissions: no `permissions:` here on purpose. A reusable workflow cannot ask for more than its
+# caller grants (a caller without it would not even start), so it inherits the caller's: every
+# ci.yml grants `contents: read`, and `actions: read` lets it read develop's runs (plantilla/ci.yml).
 name: check
 
 on:
@@ -14,9 +22,10 @@ on:
         description: Run check.conf's base.* commands in their own job («con base»), with a throwaway Postgres 17 in PRUEBAS_PG_URL
         type: boolean
         default: false
-
-permissions:
-  contents: read
+      reutilizar:
+        description: On a push to main, reuse develop's green full check of the same commit instead of running it again
+        type: boolean
+        default: true
 
 concurrency:
   group: check-${{ github.repository }}-${{ github.ref }}
@@ -27,21 +36,49 @@ jobs:
     name: ${{ github.event_name == 'pull_request' && 'rápido' || 'completo' }}
     runs-on: [self-hosted, pop-os]
     timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 45 }}
+    outputs:
+      # The develop run whose green this one reuses (empty: it ran entirely).
+      origen: ${{ steps.verde.outputs.origen }}
     steps:
       - uses: actions/checkout@v5
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.reutilizar
+        with:
+          repository: unho-hq/ci
+          ref: v1
+          path: .unho-ci
+      - uses: actions/setup-node@v5
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.reutilizar
+        with:
+          node-version: 22
+      - name: ¿Ya está en verde en develop?
+        id: verde
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.reutilizar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.sha }}
+          FLUJO_REF: ${{ github.workflow_ref }}
+          POSTGRES: ${{ inputs.postgres }}
+        # Keep the script, drop the folder (the repo's checkout below would see it).
+        run: |
+          cp .unho-ci/bin/verde-de-develop.mjs "$RUNNER_TEMP/verde-de-develop.mjs"
+          rm -rf .unho-ci
+          node "$RUNNER_TEMP/verde-de-develop.mjs"
+      - uses: actions/checkout@v5
+        if: steps.verde.outputs.origen == ''
         with:
           fetch-depth: 0
       - uses: actions/setup-node@v5
-        if: hashFiles('package.json') != ''
+        if: steps.verde.outputs.origen == '' && hashFiles('package.json') != ''
         with:
           node-version: 22
       - name: pnpm
-        if: hashFiles('pnpm-lock.yaml') != ''
+        if: steps.verde.outputs.origen == '' && hashFiles('pnpm-lock.yaml') != ''
         run: corepack enable && pnpm config set store-dir "$HOME/.cache/pnpm-store" && pnpm install --frozen-lockfile --prefer-offline
       - name: npm
-        if: hashFiles('package-lock.json') != ''
+        if: steps.verde.outputs.origen == '' && hashFiles('package-lock.json') != ''
         run: npm ci --prefer-offline --no-audit --no-fund
       - name: checks
+        if: steps.verde.outputs.origen == ''
         env:
           UNHO_CI_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}
         run: bash ./check.sh ${{ github.event_name == 'pull_request' && '--rapido' || '' }}
@@ -56,18 +93,33 @@ jobs:
       # One container per job: unique per run and attempt, and only ever this one is touched.
       UNHO_CI_PG_NOMBRE: unho-ci-pg-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
+      - name: Verde de develop
+        # The check job found develop's run of this commit with «con base» green too.
+        if: needs.check.outputs.origen != ''
+        env:
+          ORIGEN: ${{ needs.check.outputs.origen }}
+        run: |
+          echo "::notice title=Verde de develop::Este commit ya pasó «con base» en develop: $ORIGEN"
+          {
+            echo
+            echo "### ✓ Verde de develop, no se repite"
+            echo
+            echo "Este commit es el mismo que ya pasó «con base» en \`develop\`: [ver la ejecución]($ORIGEN). No se vuelve a correr."
+          } >>"$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v5
+        if: needs.check.outputs.origen == ''
       - uses: actions/setup-node@v5
-        if: hashFiles('package.json') != ''
+        if: needs.check.outputs.origen == '' && hashFiles('package.json') != ''
         with:
           node-version: 22
       - name: pnpm
-        if: hashFiles('pnpm-lock.yaml') != ''
+        if: needs.check.outputs.origen == '' && hashFiles('pnpm-lock.yaml') != ''
         run: corepack enable && pnpm config set store-dir "$HOME/.cache/pnpm-store" && pnpm install --frozen-lockfile --prefer-offline
       - name: npm
-        if: hashFiles('package-lock.json') != ''
+        if: needs.check.outputs.origen == '' && hashFiles('package-lock.json') != ''
         run: npm ci --prefer-offline --no-audit --no-fund
       - name: checks con base
+        if: needs.check.outputs.origen == ''
         env:
           UNHO_CI_POSTGRES: docker
         # check.sh starts the Postgres, runs base.* with PRUEBAS_PG_URL and removes it when it ends.
@@ -75,7 +127,7 @@ jobs:
       - name: Borrar el Postgres de usar y tirar
         # Safety net (cancelled or killed run): check.sh already removes it. Only our own container,
         # by its name and its unho.ci=postgres label; it would also go by itself within 2 h.
-        if: always()
+        if: always() && needs.check.outputs.origen == ''
         run: |
           if [ "$(docker inspect -f '{{index .Config.Labels "unho.ci"}}' "$UNHO_CI_PG_NOMBRE" 2>/dev/null)" = postgres ]; then
             docker rm -f -v "$UNHO_CI_PG_NOMBRE" >/dev/null || true
