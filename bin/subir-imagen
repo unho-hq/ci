@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Builds the app's image for one commit and pushes it to the home registry, so that every build
+# stays findable by its branch and its commit (workflows «imagen» and «actualizar-unho»).
+#
+# Why: the image used to be pushed only as <registro>/<app>:<commit>. When Ops takes develop to
+# production it moves main to develop's commit, and main's build of that same commit overwrote the
+# tag: from then on the registry only had main's image of it (label unho.rama=main), develop's was
+# gone from the list, «Poner» with develop's digest said «no está en el registro», and Ops' watcher
+# took development back to an older develop image (07-12-2026).
+#
+# Tags pushed:
+#   <app>:<commit>-<rama>  one per commit and branch («/» and other odd characters become «-»).
+#                          Written once and never overwritten: if it is already in the registry the
+#                          build is skipped and that image is the output (a re-run changes nothing).
+#   <app>:<commit>         the tag Ops reads today, kept for compatibility. Who may (re)point it:
+#                            main     always (Ops takes production from the main-labelled image of
+#                                     the commit it moved main to);
+#                            develop  unless <commit>-main exists (main's image of it wins);
+#                            others   (pull requests) only when the commit has no image at all.
+#                          It is pushed before the branch tag, so a job that dies in between is
+#                          rebuilt by its re-run.
+# Every image carries the labels unho.app, unho.commit and unho.rama (the exact branch name).
+#
+# Exit codes: 0 pushed (or already there), 1 build, push or registry failed, 2 misconfigured.
+#
+# Environment:
+#   COMMIT                 full sha of the commit being built
+#   RAMA                   branch it was built from (a pull request's head branch)
+#   REGISTRO               registry the images are named after (default 127.0.0.1:5000)
+#   UNHO_CI_REGISTRO_URL   the registry's HTTP address (default http://$REGISTRO)
+#   GITHUB_OUTPUT          gets imagen=<registro>/<app>@sha256:… and etiqueta=<registro>/<app>:<tag>
+#   GITHUB_STEP_SUMMARY    where the summary goes (optional)
+#   UNHO_CI_DOCKER, UNHO_CI_CURL   docker and curl to use (tests)
+# Runs in the app's folder (unho.yaml and Dockerfile).
+set -uo pipefail
+
+commit="${COMMIT:-}"
+rama="${RAMA:-}"
+registro="${REGISTRO:-127.0.0.1:5000}"
+url="${UNHO_CI_REGISTRO_URL:-http://$registro}"
+DOCKER="${UNHO_CI_DOCKER:-docker}"
+CURL="${UNHO_CI_CURL:-curl}"
+
+resumen() { [ -n "${GITHUB_STEP_SUMMARY:-}" ] && printf '%s\n' "$@" >>"$GITHUB_STEP_SUMMARY"; return 0; }
+salida() { [ -n "${GITHUB_OUTPUT:-}" ] && printf '%s\n' "$@" >>"$GITHUB_OUTPUT"; return 0; }
+mal() { echo "$1" >&2; resumen "" "### ✗ Imagen: $1"; exit "${2:-2}"; }
+
+[ -f unho.yaml ] || mal "No hay unho.yaml en $(pwd)."
+app="$(sed -n 's/^app:[[:space:]]*\([a-z][a-z0-9-]*\).*/\1/p' unho.yaml | head -1)"
+[ -n "$app" ] || mal "unho.yaml no dice app:"
+[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || mal "COMMIT no es un sha completo: «$commit»."
+[ -n "$rama" ] || mal "Falta RAMA (la rama de la que sale la imagen)."
+
+# A Docker tag allows [A-Za-z0-9_.-] and 128 characters: 40 (commit) + 1 + up to 87 of the branch.
+sufijo="$(printf '%s' "$rama" | tr -c 'A-Za-z0-9_.-' '-' | cut -c1-87)"
+tag_rama="$commit-$sufijo"
+ref_rama="$registro/$app:$tag_rama"
+ref_comun="$registro/$app:$commit"
+
+ACEPTA="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+cabeceras="$(mktemp)"
+trap 'rm -f "$cabeceras"' EXIT
+
+# Is <tag> in the registry? 0 yes (its digest in $digest), 1 no, 2 the registry did not answer.
+digest=""
+existe() {
+  local codigo
+  digest=""
+  : >"$cabeceras"
+  codigo="$("$CURL" -sS -I -o /dev/null -D "$cabeceras" -w '%{http_code}' -H "Accept: $ACEPTA" "$url/v2/$app/manifests/$1")" || codigo="${codigo:-000}"
+  case "$codigo" in
+    200)
+      digest="$(tr -d '\r' <"$cabeceras" | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest:[[:space:]]*\(sha256:[0-9a-f]\{64\}\)[[:space:]]*$/\1/p' | tail -1)"
+      return 0 ;;
+    404) return 1 ;;
+    *) echo "El registro ($url) no contesta bien a $app:$1 (código $codigo)." >&2; return 2 ;;
+  esac
+}
+# existe, but a registry that does not answer stops the job (nothing built or pushed at random).
+hay() {
+  existe "$1"
+  local r=$?
+  [ "$r" = 2 ] && mal "El registro de imágenes no contesta ($url): no se construye nada." 1
+  return "$r"
+}
+
+terminar() { # $1 = what happened, in Spanish (one line for the summary)
+  salida "imagen=$registro/$app@$digest" "etiqueta=$ref_rama"
+  echo "Imagen: $registro/$app@$digest ($tag_rama)"
+  resumen "### Imagen: \`$registro/$app@$digest\`" "" "$1"
+  exit 0
+}
+
+if hay "$tag_rama"; then
+  [ -n "$digest" ] || mal "El registro tiene $app:$tag_rama pero no dice su digest." 1
+  terminar "Ya estaba en el registro como \`$app:$tag_rama\`: no se vuelve a construir ni se toca ninguna etiqueta."
+fi
+
+# Who may (re)point the old <commit> tag (see the header).
+case "$rama" in
+  main) comun=si ;;
+  develop) if hay "$commit-main"; then comun=no; else comun=si; fi ;;
+  *) if hay "$commit"; then comun=no; else comun=si; fi ;;
+esac
+
+# --network host: npm reaches the home registry on Tailscale while building.
+"$DOCKER" build --network host --label "unho.app=$app" --label "unho.commit=$commit" --label "unho.rama=$rama" -t "$ref_rama" . ||
+  mal "La imagen no se ha podido construir." 1
+if [ "$comun" = si ]; then
+  { "$DOCKER" tag "$ref_rama" "$ref_comun" && "$DOCKER" push -q "$ref_comun"; } || mal "No se ha podido subir $app:$commit al registro." 1
+fi
+"$DOCKER" push -q "$ref_rama" || mal "No se ha podido subir $app:$tag_rama al registro." 1
+
+existe "$tag_rama" && [ -n "$digest" ] || mal "Subida, pero el registro no devuelve $app:$tag_rama con su digest." 1
+if [ "$comun" = si ]; then
+  terminar "Etiquetas: \`$app:$tag_rama\` y \`$app:$commit\`."
+elif [ "$rama" = develop ]; then
+  terminar "Etiqueta: \`$app:$tag_rama\`. \`$app:$commit\` se queda como estaba: es la imagen de main de ese commit."
+else
+  terminar "Etiqueta: \`$app:$tag_rama\`. \`$app:$commit\` se queda como estaba: ese commit ya tenía imagen."
+fi

@@ -430,6 +430,131 @@ comprueba "el workflow sube con bin/subir-con-reintento" grep -q 'bin/subir-con-
 comprueba "CI e imagen solo si subido == true" test "$(grep -c "if: steps.subir.outputs.subido == 'true'" "$FLUJO_YML")" = 2
 comprueba "la rama unho/actualizar solo si falla el CI completo" grep -q "if: failure() && steps.check.outcome == 'failure'$" "$FLUJO_YML"
 
+# The app's image (bin/subir-imagen): one tag per commit and branch, never overwritten, so main's
+# build of a commit never hides develop's image of it. A fake docker builds and pushes into a fake
+# registry (one file per tag holding its digest) that a fake curl answers like the registry's API.
+mkdir -p "$FALSO/locales" "$FALSO/registro"
+cat >"$FALSO/docker-imagen" <<'FIN'
+#!/usr/bin/env bash
+# Fake docker for the image tests: local images are files in $FALSO/locales holding their id.
+echo "$*" >>"$FALSO/imagen-llamadas.log"
+cod() { printf '%s' "$1" | tr '/:' '__'; }
+case "$1" in
+  build)
+    [ -n "${FALSO_BUILD_FALLA:-}" ] && exit 1
+    ref="" previo=""
+    for a in "$@"; do [ "$previo" = "-t" ] && ref="$a"; previo="$a"; done
+    n=$(($(cat "$FALSO/contador" 2>/dev/null || echo 0) + 1))
+    echo "$n" >"$FALSO/contador"
+    printf '%064x' "$n" >"$FALSO/locales/$(cod "$ref")" ;;
+  tag) cp "$FALSO/locales/$(cod "$2")" "$FALSO/locales/$(cod "$3")" ;;
+  push)
+    [ -n "${FALSO_PUSH_FALLA:-}" ] && exit 1
+    ref="${!#}" && resto="${ref#*/}"
+    mkdir -p "$FALSO/registro/${resto%%:*}"
+    echo "sha256:$(cat "$FALSO/locales/$(cod "$ref")")" >"$FALSO/registro/${resto%%:*}/${resto#*:}" ;;
+esac
+FIN
+cat >"$FALSO/curl-registro" <<'FIN'
+#!/usr/bin/env bash
+# Fake curl for the registry: HEAD /v2/<app>/manifests/<tag> → 200 with its digest, or 404.
+echo "$*" >>"$FALSO/registro-curl.log"
+cabeceras="" previo=""
+for a in "$@"; do [ "$previo" = "-D" ] && cabeceras="$a"; previo="$a"; done
+[ -n "${FALSO_REGISTRO_CAIDO:-}" ] && { printf 000; exit 7; }
+ruta="${!#}" && ruta="${ruta#*/v2/}"
+fichero="$FALSO/registro/${ruta%%/manifests/*}/${ruta##*/manifests/}"
+if [ -f "$fichero" ]; then
+  printf 'HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.distribution.manifest.v2+json\r\nDocker-Content-Digest: %s\r\n\r\n' "$(cat "$fichero")" >"$cabeceras"
+  printf 200
+else
+  printf 'HTTP/1.1 404 Not Found\r\n\r\n' >"$cabeceras"
+  printf 404
+fi
+FIN
+chmod +x "$FALSO/docker-imagen" "$FALSO/curl-registro"
+
+repo imagen
+echo "app: prueba" >unho.yaml && echo "FROM scratch" >Dockerfile
+git add -A && git commit -q -m "feat: app"
+C="$(git rev-parse HEAD)"
+SALIDA_IMG="$TMP/salida-imagen"
+export C SALIDA_IMG
+subir_imagen() { # $1 = branch; extra env as VAR=value arguments
+  local r=$1
+  shift
+  : >"$RESUMEN" && : >"$SALIDA_IMG" && : >"$FALSO/imagen-llamadas.log"
+  env UNHO_CI_DOCKER="$FALSO/docker-imagen" UNHO_CI_CURL="$FALSO/curl-registro" GITHUB_OUTPUT="$SALIDA_IMG" \
+    GITHUB_STEP_SUMMARY="$RESUMEN" COMMIT="$C" RAMA="$r" "$@" bash "$RAIZ/bin/subir-imagen"
+}
+en_registro() { cat "$FALSO/registro/prueba/$1" 2>/dev/null; } # $1 = tag → its digest
+
+espera 0 "imagen: develop construye y sube <commit>-develop y <commit>" subir_imagen develop
+DEV="$(en_registro "$C-develop")"
+comprueba "las dos etiquetas son la misma imagen" bash -c '[ -n "$0" ] && [ "$0" = "$1" ]' "$DEV" "$(en_registro "$C")"
+comprueba "con las etiquetas unho.app, unho.commit y unho.rama" grep -q "^build --network host --label unho.app=prueba --label unho.commit=$C --label unho.rama=develop -t 127.0.0.1:5000/prueba:$C-develop .$" "$FALSO/imagen-llamadas.log"
+comprueba "sube primero <commit> y al final la de la rama" bash -c 'grep "^push" "$0" | tr "\n" " " | grep -qx "push -q 127.0.0.1:5000/prueba:$C push -q 127.0.0.1:5000/prueba:$C-develop "' "$FALSO/imagen-llamadas.log"
+comprueba "la salida imagen= es la de la rama, por digest" bash -c 'grep -qx "imagen=127.0.0.1:5000/prueba@$1" "$0" && grep -qx "etiqueta=127.0.0.1:5000/prueba:$C-develop" "$0"' "$SALIDA_IMG" "$DEV"
+comprueba "el resumen dice la imagen y sus etiquetas" bash -c 'grep -q "### Imagen: \`127.0.0.1:5000/prueba@$1\`" "$0" && grep -q "prueba:$C-develop\` y \`prueba:$C\`" "$0"' "$RESUMEN" "$DEV"
+
+# Ops moves main to develop's commit: main's build of the same commit.
+espera 0 "imagen: main del mismo commit construye <commit>-main" subir_imagen main
+MAIN="$(en_registro "$C-main")"
+comprueba "main no pisa la imagen de develop de ese commit" test "$(en_registro "$C-develop")" = "$DEV"
+comprueba "main es otra imagen, con unho.rama=main" bash -c '[ -n "$0" ] && [ "$0" != "$1" ] && grep -q "label unho.rama=main -t 127.0.0.1:5000/prueba:$C-main" "$2"' "$MAIN" "$DEV" "$FALSO/imagen-llamadas.log"
+comprueba "<commit> pasa a la de main (Ops la busca ahí para producción)" test "$(en_registro "$C")" = "$MAIN"
+
+espera 0 "imagen: volver a lanzar la de develop no construye nada" subir_imagen develop
+comprueba "ni sube ni cambia ninguna etiqueta" bash -c '! grep -Eq "^(build|tag|push)" "$0" && [ "$(cat "$1/$C-develop")" = "$2" ] && [ "$(cat "$1/$C")" = "$3" ]' "$FALSO/imagen-llamadas.log" "$FALSO/registro/prueba" "$DEV" "$MAIN"
+comprueba "y da la imagen de develop que ya estaba" bash -c 'grep -qx "imagen=127.0.0.1:5000/prueba@$1" "$0" && grep -q "Ya estaba en el registro" "$2"' "$SALIDA_IMG" "$DEV" "$RESUMEN"
+espera 0 "imagen: volver a lanzar la de main tampoco" subir_imagen main
+comprueba "ni la construye ni la sube" bash -c '! grep -Eq "^(build|tag|push)" "$0" && [ "$(cat "$1/$C-main")" = "$2" ]' "$FALSO/imagen-llamadas.log" "$FALSO/registro/prueba" "$MAIN"
+
+# A pull request first, then the same commit lands on develop (fast-forward).
+git commit -q --allow-empty -m "feat: otra" && C="$(git rev-parse HEAD)"
+espera 0 "imagen: un PR sube <commit>-<rama> con «/» cambiada por «-»" subir_imagen feat/algo
+PR="$(en_registro "$C-feat-algo")"
+comprueba "con la rama tal cual en unho.rama, y <commit> porque el commit no tenía imagen" bash -c '[ -n "$0" ] && grep -q "label unho.rama=feat/algo -t 127.0.0.1:5000/prueba:$C-feat-algo " "$1" && [ "$(cat "$2/$C")" = "$0" ]' "$PR" "$FALSO/imagen-llamadas.log" "$FALSO/registro/prueba"
+espera 0 "imagen: develop del mismo commit que un PR" subir_imagen develop
+comprueba "develop se lleva <commit> (Ops pone develop en desarrollo) y el PR sigue" bash -c '[ "$(cat "$0/$C")" = "$(cat "$0/$C-develop")" ] && [ "$(cat "$0/$C-feat-algo")" = "$1" ]' "$FALSO/registro/prueba" "$PR"
+DEV="$(en_registro "$C-develop")"
+espera 0 "imagen: el PR de develop a main (rama develop) no rehace la de develop" subir_imagen develop
+comprueba "ni la toca" bash -c '! grep -q "^build" "$0" && [ "$(cat "$1/$C-develop")" = "$2" ]' "$FALSO/imagen-llamadas.log" "$FALSO/registro/prueba" "$DEV"
+espera 0 "imagen: otro PR sobre un commit que ya tiene imagen" subir_imagen arreglo
+comprueba "sube solo su etiqueta y deja <commit> como estaba" bash -c 'grep "^push" "$0" | grep -qx "push -q 127.0.0.1:5000/prueba:$C-arreglo" && [ "$(cat "$1/$C")" = "$2" ]' "$FALSO/imagen-llamadas.log" "$FALSO/registro/prueba" "$DEV"
+
+# main before develop (a commit that reaches develop from main): develop never takes <commit> from main.
+git commit -q --allow-empty -m "fix: en main" && C="$(git rev-parse HEAD)"
+espera 0 "imagen: main primero" subir_imagen main
+MAIN="$(en_registro "$C-main")"
+espera 0 "imagen: y luego develop del mismo commit" subir_imagen develop
+comprueba "develop tiene su etiqueta y <commit> sigue siendo la de main" bash -c '[ -n "$(cat "$0/$C-develop")" ] && [ "$(cat "$0/$C-develop")" != "$1" ] && [ "$(cat "$0/$C")" = "$1" ] && grep -q "es la imagen de main de ese commit" "$2"' "$FALSO/registro/prueba" "$MAIN" "$RESUMEN"
+
+# Branch names a tag cannot hold, and very long ones: the tag stays valid (≤ 128, [A-Za-z0-9_.-]).
+espera 0 "imagen: una rama con caracteres raros" subir_imagen "Feat/ñu raro+x"
+comprueba "su etiqueta solo lleva caracteres válidos" bash -c 'grep -q "^etiqueta=127.0.0.1:5000/prueba:$C-Feat-[-]*u-raro-x$" "$0"' "$SALIDA_IMG"
+espera 0 "imagen: una rama de 200 caracteres" subir_imagen "feat/$(printf 'a%.0s' $(seq 1 195))"
+comprueba "su etiqueta no pasa de 128 caracteres" bash -c 't="$(sed -n "s/^etiqueta=[^:]*:[^:]*://p" "$0")"; [ "${#t}" = 128 ] && [[ "$t" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]' "$SALIDA_IMG"
+
+# Failures: nothing is pushed at random.
+git commit -q --allow-empty -m "fix: fallos" && C="$(git rev-parse HEAD)"
+espera 1 "imagen: sin registro, falla sin construir" subir_imagen develop FALSO_REGISTRO_CAIDO=1
+comprueba "ni construye ni sube, y lo dice" bash -c '! grep -Eq "^(build|push)" "$0" && grep -q "no contesta" "$1"' "$FALSO/imagen-llamadas.log" "$RESUMEN"
+espera 1 "imagen: si no se construye, falla" subir_imagen develop FALSO_BUILD_FALLA=1
+comprueba "y no sube nada" bash -c '! grep -q "^push" "$0" && [ ! -e "$1/$C-develop" ] && [ ! -e "$1/$C" ]' "$FALSO/imagen-llamadas.log" "$FALSO/registro/prueba"
+espera 1 "imagen: si el push falla, falla" subir_imagen develop FALSO_PUSH_FALLA=1
+comprueba "sin etiqueta de rama: volver a lanzarlo la construye de nuevo" test ! -e "$FALSO/registro/prueba/$C-develop"
+espera 2 "imagen: un COMMIT que no es un sha completo es CI mal montado" subir_imagen develop COMMIT=abc123
+espera 2 "imagen: sin RAMA es CI mal montado" subir_imagen ""
+echo "nombre: prueba" >unho.yaml
+espera 2 "imagen: unho.yaml sin app: es CI mal montado" subir_imagen develop
+
+# Both workflows build through it.
+IMAGEN_YML="$RAIZ/.github/workflows/imagen.yml"
+comprueba "imagen.yml y actualizar-unho.yml construyen con bin/subir-imagen" bash -c 'for f in "$0" "$1"; do grep -q "cp \"\$GITHUB_WORKSPACE/.unho-ci/bin/subir-imagen\" \"\$RUNNER_TEMP/subir-imagen\"" "$f" && grep -q "bash \"\$RUNNER_TEMP/subir-imagen\"" "$f" || exit 1; done' "$IMAGEN_YML" "$RAIZ/.github/workflows/actualizar-unho.yml"
+comprueba "ninguno sube imágenes por su cuenta ni deja .unho-ci dentro de la imagen" bash -c 'for f in "$0" "$1"; do ! grep -q "docker push" "$f" && grep -q "rm -rf \"\$GITHUB_WORKSPACE/.unho-ci\"" "$f" || exit 1; done' "$IMAGEN_YML" "$RAIZ/.github/workflows/actualizar-unho.yml"
+comprueba "imagen.yml baja unho-hq/ci y sigue dando la salida imagen" bash -c 'grep -q "repository: unho-hq/ci" "$0" && grep -q "imagen: \${{ steps.subir.outputs.imagen }}" "$0"' "$IMAGEN_YML"
+
 echo "1..$n"
 if [ "$fallos" -gt 0 ]; then
   echo "# $fallos fallos"
