@@ -6,14 +6,19 @@
 # throwaway Postgres 17 started on the runner for that job only (bin/postgres-ci), after the first
 # job is green, so the fast check never waits for it.
 # A push to main of a commit that already passed the full check (and «con base») on develop does not
-# run it again: Ops takes develop to production by moving main to that very commit. Each job ends
-# green in seconds and says which develop run the green comes from (bin/verde-de-develop.mjs). Not
-# found, not green or not readable: it runs entirely, as before.
+# run it again: Ops takes develop to production by moving main to that very commit. The check job ends
+# green in seconds and says which develop run the green comes from (bin/verde-de-develop.mjs). A
+# develop→main merge commit is a new commit with the very tree develop checked: then only the
+# integrated checks run (they also look at the commit). Not found, not green or not readable: it runs
+# entirely, as before.
 # A push to develop whose code (the same git tree) already passed the fast check (and «con base») in
 # the pull request it was merged from does not run those again (bin/verde-del-pr.mjs): the full check
-# runs only the integrated checks and completo.* (`check.sh --sin-rapido`) and «con base» ends green
-# in seconds, pointing at the pull request's run. Every job writes the tree it checked out in its log
-# (unho-ci-arbol=…) right after the checkout: that is how a later run knows it is the same code.
+# runs only the integrated checks and completo.* (`check.sh --sin-rapido`), pointing at the pull
+# request's run. Every job writes the tree it checked out in its log (unho-ci-arbol=…) right after the
+# checkout: that is how a later run knows it is the same code.
+# When the green is reused, the «con base» job does not run at all (it shows as «skipped»): the
+# decision comes from the check job, which runs anyway, so no runner is taken just to say «ya en
+# verde». A skipped job counts as passed for GitHub (a run with it is green) and for Ops.
 #
 # Permissions: no `permissions:` here on purpose. A reusable workflow cannot ask for more than its
 # caller grants (a caller without it would not even start), so it inherits the caller's: every
@@ -47,14 +52,14 @@ jobs:
     runs-on: [self-hosted, pop-os]
     timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 45 }}
     outputs:
-      # The develop run whose green this one reuses (empty: it ran entirely).
+      # The develop run of this very commit whose green this one reuses (empty: none).
       origen: ${{ steps.verde.outputs.origen }}
+      # The develop run of another commit with this very tree whose green this one reuses (empty: none).
+      origen_arbol: ${{ steps.verde.outputs.origen_arbol }}
       # The pull request run whose fast check this one reuses (empty: none).
       pr: ${{ steps.pr.outputs.origen }}
       # «con base» already green for this code: where, and in which words.
-      base_hecha: ${{ steps.verde.outputs.origen || steps.pr.outputs.origen }}
-      # Quoted: unquoted, YAML reads « #» as the start of a comment and cuts the expression (v1.12.0).
-      base_de: "${{ steps.verde.outputs.origen != '' && '`develop`' || format('el PR #{0}', steps.pr.outputs.pr) }}"
+      base_hecha: ${{ steps.verde.outputs.origen || steps.verde.outputs.origen_arbol || steps.pr.outputs.origen }}
     steps:
       - uses: actions/checkout@v5
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && inputs.reutilizar
@@ -68,10 +73,10 @@ jobs:
           node-version: 22
       - name: Scripts del CI
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && inputs.reutilizar
-        # Keep the scripts, drop the folder (the repo's checkout below would see it).
+        # Out of the workspace (the repo's checkout below would see it); the runner empties RUNNER_TEMP.
         run: |
-          cp .unho-ci/bin/verde-de-develop.mjs .unho-ci/bin/verde-del-pr.mjs "$RUNNER_TEMP/"
-          rm -rf .unho-ci
+          rm -rf "$RUNNER_TEMP/unho-ci"
+          mv .unho-ci "$RUNNER_TEMP/unho-ci"
       - name: ¿Ya está en verde en develop?
         id: verde
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.reutilizar
@@ -80,7 +85,7 @@ jobs:
           COMMIT: ${{ github.sha }}
           FLUJO_REF: ${{ github.workflow_ref }}
           POSTGRES: ${{ inputs.postgres }}
-        run: node "$RUNNER_TEMP/verde-de-develop.mjs"
+        run: node "$RUNNER_TEMP/unho-ci/bin/verde-de-develop.mjs"
       - name: ¿Ya pasó en su PR?
         id: pr
         if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && inputs.reutilizar
@@ -89,7 +94,7 @@ jobs:
           COMMIT: ${{ github.sha }}
           FLUJO_REF: ${{ github.workflow_ref }}
           POSTGRES: ${{ inputs.postgres }}
-        run: node "$RUNNER_TEMP/verde-del-pr.mjs"
+        run: node "$RUNNER_TEMP/unho-ci/bin/verde-del-pr.mjs"
       - uses: actions/checkout@v5
         if: steps.verde.outputs.origen == ''
         with:
@@ -99,7 +104,8 @@ jobs:
         if: steps.verde.outputs.origen == ''
         # The git tree this job checks, in its log, before any of the repo's code runs: a later push to
         # develop of the same code reads it to reuse this green (bin/verde-del-pr.mjs). Also whether
-        # check.conf has completo.* lines (with the PR's green and none, nothing needs installing).
+        # check.conf has completo.* lines (with the PR's green and none, nothing needs installing; with
+        # develop's green of the same tree, nothing does either).
         run: |
           echo "unho-ci-arbol=$(git rev-parse 'HEAD^{tree}')"
           if grep -qE '^[[:space:]]*completo[.][a-z0-9-]+[[:space:]]*=' check.conf 2>/dev/null; then
@@ -108,27 +114,36 @@ jobs:
             echo "completo=no" >>"$GITHUB_OUTPUT"
           fi
       - uses: actions/setup-node@v5
-        if: steps.verde.outputs.origen == '' && (steps.pr.outputs.origen == '' || steps.arbol.outputs.completo == 'si') && hashFiles('package.json') != ''
+        if: steps.verde.outputs.origen == '' && steps.verde.outputs.origen_arbol == '' && (steps.pr.outputs.origen == '' || steps.arbol.outputs.completo == 'si') && hashFiles('package.json') != ''
         with:
           node-version: 22
       - name: pnpm
-        if: steps.verde.outputs.origen == '' && (steps.pr.outputs.origen == '' || steps.arbol.outputs.completo == 'si') && hashFiles('pnpm-lock.yaml') != ''
+        if: steps.verde.outputs.origen == '' && steps.verde.outputs.origen_arbol == '' && (steps.pr.outputs.origen == '' || steps.arbol.outputs.completo == 'si') && hashFiles('pnpm-lock.yaml') != ''
         # The store by environment (this step and the next ones), never `pnpm config set`: runners in
         # parallel on the same machine would all write the same global rc file.
         run: echo "npm_config_store_dir=$HOME/.cache/pnpm-store" >>"$GITHUB_ENV" && corepack enable && npm_config_store_dir="$HOME/.cache/pnpm-store" pnpm install --frozen-lockfile --prefer-offline
       - name: npm
-        if: steps.verde.outputs.origen == '' && (steps.pr.outputs.origen == '' || steps.arbol.outputs.completo == 'si') && hashFiles('package-lock.json') != ''
+        if: steps.verde.outputs.origen == '' && steps.verde.outputs.origen_arbol == '' && (steps.pr.outputs.origen == '' || steps.arbol.outputs.completo == 'si') && hashFiles('package-lock.json') != ''
         run: npm ci --prefer-offline --no-audit --no-fund
       - name: checks
-        if: steps.verde.outputs.origen == ''
+        if: steps.verde.outputs.origen == '' && steps.verde.outputs.origen_arbol == ''
         env:
           UNHO_CI_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}
         # Pull request: fast. Push: full; after the PR's green on the same code, without rapido.*.
         run: bash ./check.sh ${{ github.event_name == 'pull_request' && '--rapido' || (steps.pr.outputs.origen != '' && '--sin-rapido' || '') }}
+      - name: checks integrados
+        # main with develop's green of the same tree under another commit: the code already passed, the
+        # commit did not. The integrated checks of the very ci version this workflow runs (no install).
+        if: steps.verde.outputs.origen == '' && steps.verde.outputs.origen_arbol != ''
+        env:
+          UNHO_CI_BASE: HEAD~1
+        run: bash "$RUNNER_TEMP/unho-ci/bin/check" --solo-integrados
 
   base:
     name: con base
-    if: inputs.postgres
+    # Not at all when the check job found this code's «con base» already green (develop's run of this
+    # commit or tree on main, the pull request's on develop): it shows as «skipped», with no runner.
+    if: inputs.postgres && needs.check.outputs.base_hecha == ''
     needs: check
     runs-on: [self-hosted, pop-os]
     timeout-minutes: ${{ github.event_name == 'pull_request' && 15 || 45 }}
@@ -136,40 +151,22 @@ jobs:
       # One container per job: unique per run and attempt, and only ever this one is touched.
       UNHO_CI_PG_NOMBRE: unho-ci-pg-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      - name: Ya en verde
-        # The check job found develop's run of this commit (main), or the pull request's run of this
-        # very code (develop), with «con base» green too.
-        if: needs.check.outputs.base_hecha != ''
-        env:
-          ORIGEN: ${{ needs.check.outputs.base_hecha }}
-          DE: ${{ needs.check.outputs.base_de }}
-        run: |
-          echo "::notice title=Ya en verde::Este código ya pasó «con base» en $DE: $ORIGEN"
-          {
-            echo
-            echo "### ✓ Ya pasó «con base» en $DE, no se repite"
-            echo
-            echo "Este código es el mismo que ya pasó «con base» en $DE: [ver la ejecución]($ORIGEN). No se vuelve a correr."
-          } >>"$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v5
-        if: needs.check.outputs.base_hecha == ''
       - name: Árbol probado
         # The tree this job checks, in its log (see the check job).
-        if: needs.check.outputs.base_hecha == ''
         run: echo "unho-ci-arbol=$(git rev-parse 'HEAD^{tree}')"
       - uses: actions/setup-node@v5
-        if: needs.check.outputs.base_hecha == '' && hashFiles('package.json') != ''
+        if: hashFiles('package.json') != ''
         with:
           node-version: 22
       - name: pnpm
-        if: needs.check.outputs.base_hecha == '' && hashFiles('pnpm-lock.yaml') != ''
+        if: hashFiles('pnpm-lock.yaml') != ''
         # The store by environment, never `pnpm config set` (see the check job).
         run: echo "npm_config_store_dir=$HOME/.cache/pnpm-store" >>"$GITHUB_ENV" && corepack enable && npm_config_store_dir="$HOME/.cache/pnpm-store" pnpm install --frozen-lockfile --prefer-offline
       - name: npm
-        if: needs.check.outputs.base_hecha == '' && hashFiles('package-lock.json') != ''
+        if: hashFiles('package-lock.json') != ''
         run: npm ci --prefer-offline --no-audit --no-fund
       - name: checks con base
-        if: needs.check.outputs.base_hecha == ''
         env:
           UNHO_CI_POSTGRES: docker
         # check.sh starts the Postgres, runs base.* with PRUEBAS_PG_URL and removes it when it ends.
@@ -177,7 +174,7 @@ jobs:
       - name: Borrar el Postgres de usar y tirar
         # Safety net (cancelled or killed run): check.sh already removes it. Only our own container,
         # by its name and its unho.ci=postgres label; it would also go by itself within 2 h.
-        if: always() && needs.check.outputs.base_hecha == ''
+        if: always()
         run: |
           if [ "$(docker inspect -f '{{index .Config.Labels "unho.ci"}}' "$UNHO_CI_PG_NOMBRE" 2>/dev/null)" = postgres ]; then
             docker rm -f -v "$UNHO_CI_PG_NOMBRE" >/dev/null || true
