@@ -216,6 +216,15 @@ Es **público**: así cualquier repo privado lo baja y llama a su workflow sin c
 - El CI de este repo llama a `check.yml`, `imagen.yml` y `actualizar-unho.yml` con trabajos que nunca corren (`if: false`, nada va a `pop-os`): GitHub los lee igual al empezar, así que un workflow que no se puede leer hace fallar el CI del PR antes de mover la `v1`.
 - El CI de este repo, además, arranca y borra un Postgres de verdad con Docker (en la máquina de GitHub) y comprueba que no queda ni contenedor ni volumen.
 - Y construye y sube imágenes de `develop` y de `main` del mismo commit a un registro de verdad (`registry:2`, en la máquina de GitHub) con `bin/subir-imagen`, y comprueba que `main` no esconde la de `develop`, que la de `main` reutiliza las capas de la de `develop` con `unho.rama=main`, el mismo `unho.commit` y el mismo `ENV`, y que un commit que solo llega a `main` se construye entero. También, que tras un squash `develop` reutiliza la imagen del PR del mismo árbol (mismas capas y `ENV`, con su `unho.commit` y `unho.rama`).
-- Publicar: PR → merge → mover la tag `v1` (y crear `v1.x.y`).
+- Publicar: PR → merge → crear `v1.x.y` → probarla en una app de verdad → mover la tag `v1`.
+- **Probar una versión antes de mover `v1` (desde v1.12.1).** En una app, en una rama, se fija la versión en los tres sitios, porque `check.yml` e `imagen.yml` bajan sus scripts aparte:
+
+  ```yaml
+  # .github/workflows/ci.yml           # .github/workflows/imagen.yml
+  uses: unho-hq/ci/.github/workflows/check.yml@v1.12.1     uses: unho-hq/ci/.github/workflows/imagen.yml@v1.12.1
+  with: { version: v1.12.1 }                                with: { version: v1.12.1 }
+  ```
+
+  y `version = v1.12.1` en `check.conf`. Cuando `v1` se mueve, todo vuelve a `v1`. Sin `with: version`, los scripts salen de `v1` aunque el workflow sea de otra versión.
 
 **Pendiente (paso 6, con los paquetes):** la configuración compartida de Renovate.

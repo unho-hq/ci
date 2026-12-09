@@ -32,6 +32,10 @@ on:
         description: On a push to main, reuse develop's green full check of the same commit; on a push to develop, the green fast check (and «con base») of the pull request with the same code
         type: boolean
         default: true
+      version:
+        description: Tag of unho-hq/ci whose scripts (bin/verde-*.mjs) this run uses. Keep v1; a caller pinned to a fixed tag (e.g. check.yml@v1.12.1, to try a release before v1 moves) gives the same tag here
+        type: string
+        default: v1
 
 concurrency:
   group: check-${{ github.repository }}-${{ github.ref }}
@@ -56,7 +60,7 @@ jobs:
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && inputs.reutilizar
         with:
           repository: unho-hq/ci
-          ref: v1
+          ref: ${{ inputs.version }}
           path: .unho-ci
       - uses: actions/setup-node@v5
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && inputs.reutilizar
