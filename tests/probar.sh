@@ -1052,6 +1052,32 @@ done
 CODIGO_LOGS=403 dev_api "[$(corrida_dev 31 "$ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV]}" "{401: \`$(registro_de "$ARBOL")\`}"
 espera 0 "verde por árbol: sin poder leer el registro (403) no falla" verde
 comprueba "se corre entero y dice qué añadir" bash -c 'grep -qx "origen_arbol=" "$0" && grep -q "añade \`actions: read\`" "$1"' "$SALIDA_VERDE" "$RESUMEN"
+# Any failure while looking by tree runs the check entirely (exit 0, empty outputs), never a red job.
+CODIGO_LOGS=500 dev_api "[$(corrida_dev 31 "$ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV]}" "{401: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde por árbol: GitHub falla (500) al bajar el registro" verde
+comprueba "se corre entero" bash -c 'grep -qx "origen=" "$0" && grep -qx "origen_arbol=" "$0" && ! grep -q "^ejecucion=" "$0"' "$SALIDA_VERDE"
+rutas_pr "{
+  '$R/branches/develop': [200, {name: 'develop'}],
+  '$R/git/commits/$S': [200, {sha: '$S', tree: {sha: '$ARBOL'}}],
+  '$R/actions/workflows/ci.yml/runs': [200, {workflow_runs: [$(corrida_dev 31 "$ARBOL")]}],
+  '$R/actions/runs/31/jobs': [500, {message: 'Server Error'}],
+}"
+espera 0 "verde por árbol: GitHub falla (500) al leer los trabajos" verde
+comprueba "se corre entero" bash -c 'grep -qx "origen_arbol=" "$0" && ! grep -q "^ejecucion=" "$0"' "$SALIDA_VERDE"
+rutas_pr "{
+  '$R/branches/develop': [200, {name: 'develop'}],
+  '$R/git/commits/$S': [200, {sha: '$S', tree: {sha: '$ARBOL'}}],
+  '$R/actions/workflows/ci.yml/runs': [200, '<html>no es JSON</html>'],
+}"
+espera 0 "verde por árbol: una respuesta que no es JSON" verde
+comprueba "se corre entero y dice por qué" bash -c 'grep -qx "origen_arbol=" "$0" && grep -q "no se ha podido mirar" "$1"' "$SALIDA_VERDE" "$RESUMEN"
+rutas_pr "{
+  '$R/branches/develop': [200, {name: 'develop'}],
+  '$R/git/commits/$S': [200, null],
+  '$R/actions/workflows/ci.yml/runs': [200, {workflow_runs: []}],
+}"
+espera 0 "verde por árbol: GitHub no dice el árbol del commit" verde
+comprueba "se corre entero" bash -c 'grep -qx "origen_arbol=" "$0" && ! grep -q "^ejecucion=" "$0"' "$SALIDA_VERDE"
 
 # With «con base».
 dev_api "[$(corrida_dev 31 "$ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV, $BASE_DEV]}" "{401: \`$(registro_de "$ARBOL")\`}"
@@ -1092,6 +1118,7 @@ CHECK_YML="$RAIZ/.github/workflows/check.yml"
 comprueba "check.yml no pide permisos (hereda los del ci.yml que lo llama)" bash -c '! grep -q "^permissions:" "$0" && ! grep -q "^    permissions:" "$0"' "$CHECK_YML"
 comprueba "solo mira develop en un push a main, y se puede apagar" test "$(grep -c "if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.reutilizar" "$CHECK_YML")" = 1
 comprueba "solo mira el PR en un push a develop, y se puede apagar" test "$(grep -c "if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && inputs.reutilizar" "$CHECK_YML")" = 1
+comprueba "buscar un verde nunca pone el CI en rojo: los 5 pasos que lo buscan siguen si fallan" bash -c '[ "$(grep -c "^        continue-on-error: true$" "$0")" = 5 ] && [ "$(grep -A3 "inputs.reutilizar$" "$0" | grep -c "continue-on-error: true")" = 5 ]' "$CHECK_YML"
 comprueba "los scripts se bajan para main y develop" test "$(grep -c "if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && inputs.reutilizar" "$CHECK_YML")" = 3
 comprueba "el check solo se salta con un origen" bash -c 'grep -q "^        if: steps.verde.outputs.origen == .*$" "$0" && [ "$(grep -c "if: steps.verde.outputs.origen == ..\( &&\|$\)" "$0")" = 7 ]' "$CHECK_YML"
 comprueba "«con base» solo se salta entero cuando el check encontró su verde (y sin pasos a medias)" bash -c 'grep -qx "    if: inputs.postgres && needs.check.outputs.base_hecha == .." "$0" && [ "$(grep -c "base_hecha" "$0")" = 2 ] && ! grep -q "Ya en verde" "$0"' "$CHECK_YML"

@@ -63,16 +63,21 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && inputs.reutilizar
+        # Looking for a green to reuse must never make the CI red: if any of these steps fails (the
+        # download, node, writing the outputs…), their outputs stay empty and the check runs entirely.
+        continue-on-error: true
         with:
           repository: unho-hq/ci
           ref: ${{ inputs.version }}
           path: .unho-ci
       - uses: actions/setup-node@v5
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && inputs.reutilizar
+        continue-on-error: true
         with:
           node-version: 22
       - name: Scripts del CI
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && inputs.reutilizar
+        continue-on-error: true
         # Out of the workspace (the repo's checkout below would see it); the runner empties RUNNER_TEMP.
         run: |
           rm -rf "$RUNNER_TEMP/unho-ci"
@@ -80,6 +85,7 @@ jobs:
       - name: ¿Ya está en verde en develop?
         id: verde
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.reutilizar
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ github.sha }}
@@ -89,6 +95,7 @@ jobs:
       - name: ¿Ya pasó en su PR?
         id: pr
         if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && inputs.reutilizar
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ github.sha }}
