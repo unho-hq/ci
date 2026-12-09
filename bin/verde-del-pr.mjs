@@ -25,7 +25,9 @@
 //   4. in each, a green «rápido» job (and «con base» when the caller uses Postgres) whose log says
 //      this very tree.
 // Found: writes origen=<run url>, ejecucion=<run id> and pr=<number> to GITHUB_OUTPUT and says it in
-// the summary; check.yml then runs `check.sh --sin-rapido` and skips «con base». Anything else
+// the summary; check.yml then runs `check.sh --sin-rapido` and skips the «con base» job. With «con
+// base», it also writes `unho-ci-base-de=<run id>` in the job's log: a later push to main of this
+// code follows that pointer to the PR's «con base» (bin/verde-de-develop.mjs). Anything else
 // (a direct push, «Actualizar @unho», develop moved while the PR waited, a CI older than 1.12.0, no
 // permission, GitHub down): origen is empty and the check runs entirely, as before. It never fails the
 // job and never makes up a green: the only green it passes on is the PR's, for the same code.
@@ -155,6 +157,9 @@ async function buscar() {
       ? e.html_url
       : `${env.GITHUB_SERVER_URL || "https://github.com"}/${repo}/actions/runs/${e.id}`;
     salida(`origen=${url}`, `ejecucion=${e.id}`, `pr=${pr.number}`);
+    // In this job's log, before any of the repo's code: «con base» is skipped here because of that
+    // run. A push to main of this code reads it (bin/verde-de-develop.mjs) and checks that run itself.
+    if (conBase) console.log(`unho-ci-base-de=${e.id}`);
     console.log(
       `::notice title=Verde del PR::El código de ${corto} (árbol ${arbol.slice(0, 7)}) ya pasó el rápido${conBase ? " y «con base»" : ""} en el PR #${pr.number}: ${url}`,
     );
@@ -162,7 +167,7 @@ async function buscar() {
       "",
       `### ✓ Verde del PR #${pr.number}, no se repite`,
       "",
-      `Este commit (\`${corto}\`) es exactamente el código (árbol \`${arbol.slice(0, 7)}\`) que ya pasó el rápido${conBase ? " y «con base»" : ""} en el PR #${pr.number}: [ejecución ${e.id}](${url}). Aquí solo corren los checks integrados y los \`completo.*\`.`,
+      `Este commit (\`${corto}\`) es exactamente el código (árbol \`${arbol.slice(0, 7)}\`) que ya pasó el rápido${conBase ? " y «con base»" : ""} en el PR #${pr.number}: [ejecución ${e.id}](${url}). Aquí solo corren los checks integrados y los \`completo.*\`.${conBase ? " El trabajo «con base» sale como «saltado»: ya está en verde." : ""}`,
     );
     process.exit(0);
   }

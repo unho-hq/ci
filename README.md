@@ -12,7 +12,13 @@ El CI común del ecosistema Unho (§12.6 del mapa). Todos los repos pasan los mi
 
 Los checks corren **en paralelo**; un push nuevo a la misma rama cancela la ejecución vieja.
 
-**Llevar a producción no repite el completo (desde v1.10.0).** Ops lleva `develop` a producción poniendo `main` en ese mismo commit, que ya pasó el completo (y «con base», si lo usa) en `develop`. En un push a `main`, el primer paso (`bin/verde-de-develop.mjs`) busca con el token del propio workflow una ejecución del mismo `ci.yml`, en `develop`, de ese commit, por push o lanzada a mano (nunca un PR: ese es el rápido), en verde y con el trabajo «completo» (y «con base») en verde. Si la encuentra, «completo» y «con base» acaban en verde en segundos sin volver a correr, y su resumen dice **«✓ Verde de develop, no se repite»** con el enlace a esa ejecución. Si no hay, no está en verde o no se puede leer, corre entero como siempre y el resumen dice por qué. Nunca convierte un rojo en verde: solo pasa el verde de `develop`. Para correrlo siempre: `with: { reutilizar: false }`.
+**Llevar a producción no repite el completo (desde v1.10.0).** Ops lleva `develop` a producción poniendo `main` en ese mismo commit, que ya pasó el completo (y «con base», si lo usa) en `develop`. En un push a `main`, el primer paso (`bin/verde-de-develop.mjs`) busca con el token del propio workflow una ejecución del mismo `ci.yml`, en `develop`, de ese commit, por push o lanzada a mano (nunca un PR: ese es el rápido), en verde y con el trabajo «completo» (y «con base») en verde. Si la encuentra, «completo» acaba en verde en segundos sin volver a correr, y su resumen dice **«✓ Verde de develop, no se repite»** con el enlace a esa ejecución. Si no hay, no está en verde o no se puede leer, corre entero como siempre y el resumen dice por qué. Nunca convierte un rojo en verde: solo pasa el verde de `develop`. Para correrlo siempre: `with: { reutilizar: false }`.
+
+**El mismo código con otro commit (desde v1.12.2).** Si `develop` pasa a `main` con un PR fusionado con *merge commit*, `main` recibe un commit nuevo con exactamente el árbol de git que ya probó `develop` (web, 09-12-2026: `main` 0ac8056 = `develop` bd7efe2, árbol cd93950). Antes se corría entero. Ahora, si no hay verde del mismo commit (que sigue siendo lo primero y lo más rápido), `verde-de-develop.mjs` busca la ejecución en verde más nueva de `develop` (de las 50 últimas en verde, hasta 5 con ese árbol) cuyo trabajo «completo» **dice en su registro que probó ese mismo árbol** (`unho-ci-arbol=…`, la primera línea, como en el PR). El código es el mismo, pero el commit no, así que en `main` corren solo los checks integrados (`check --solo-integrados`, de la misma versión del CI que el workflow, sin instalar nada): `autoria` mira también el commit de fusión. Su resumen dice **«✓ Verde de develop (el mismo código), no se repite»**. Si el registro no dice el árbol (CI anterior a 1.12.0) o dice otro, corre entero y lo dice.
+
+**«con base» ya no espera a un runner para decir «ya en verde» (desde v1.12.2).** Cuando el trabajo «completo» encuentra el verde (de `develop` en `main`, del PR en `develop`), el trabajo «con base» no corre: sale como **«saltado»** y no ocupa ningún runner (antes se ponía en cola, hasta ~15 min en hub, para escribir un aviso de 7 s). La decisión la toma «completo», que corre igual, así que no hace falta otra máquina. «Saltado» cuenta como pasado: la ejecución sale en verde, Ops cuenta `skipped` como verde (`consola/backend/src/servicios/github.ts`) y los repos privados del plan gratuito no tienen protección de ramas ni checks obligatorios (la API contesta 403), así que nada frena un merge. Si algún día se hace obligatorio «check / con base», GitHub también cuenta un trabajo saltado como pasado.
+
+Para que `main` sepa luego que ese «con base» saltado de `develop` estaba en verde, `verde-del-pr.mjs` deja en el registro de «completo» `unho-ci-base-de=<ejecución del PR>`. Es solo un puntero: `verde-de-develop.mjs` mira esa ejecución y solo lo acepta si su «con base» está en verde y su registro dice el mismo árbol. Sin puntero, o si no cuadra, corre entero.
 
 **Fusionar un PR no repite su rápido (desde v1.12.0).** Tras un merge squash, el commit nuevo de `develop` suele ser exactamente el código que ya pasó el rápido (y «con base») en su PR. En un push a `develop`, el paso `bin/verde-del-pr.mjs` busca con el token del workflow:
 
@@ -26,8 +32,8 @@ Por qué el registro: el CI de un PR no corre sobre la rama, sino sobre la fusi�
 Si lo encuentra:
 
 - «completo» corre solo los checks integrados y los `completo.*` (`./check.sh --sin-rapido`). Los integrados siguen: `autoria` mira el commit nuevo, no solo el código.
-- «con base» acaba en verde en segundos.
-- Los dos dicen **«✓ Verde del PR #N, no se repite»** con el enlace.
+- «con base» no corre: sale como «saltado» (desde v1.12.2; antes acababa en verde en segundos, tras esperar a un runner).
+- «completo» dice **«✓ Verde del PR #N, no se repite»** con el enlace.
 
 Corre entero, como antes, si:
 
@@ -215,7 +221,7 @@ Mediana / máximo, en segundos. «Cola» es lo que el trabajo espera a que el ú
 
 Es **público**: así cualquier repo privado lo baja y llama a su workflow sin claves. No tiene secretos, solo los checks. Su propio CI corre en las máquinas de GitHub, nunca en `pop-os`.
 
-- `bash tests/probar.sh`: 310 pruebas (303 donde no hay `flock`, como Git Bash en Windows) con repos de usar y tirar (las de Postgres y las de la imagen, con un `docker`, un `curl` y un registro falsos que apuntan cada llamada; las de «verde de develop» y «verde del PR», con un GitHub falso que apunta cada petición).
+- `bash tests/probar.sh`: 362 pruebas (355 donde no hay `flock`, como Git Bash en Windows) con repos de usar y tirar (las de Postgres y las de la imagen, con un `docker`, un `curl` y un registro falsos que apuntan cada llamada; las de «verde de develop» y «verde del PR», con un GitHub falso que apunta cada petición).
 - Las expresiones `${{ }}` de los workflows siguen enteras tras leerlos como YAML (`tests/expresiones_yaml.py`, con PyYAML; sin él se salta). Un ` #` sin comillas empieza un comentario de YAML: en la 1.12.0 cortó una expresión de `check.yml` y el CI de ninguna app podía arrancar.
 - El CI de este repo llama a `check.yml`, `imagen.yml` y `actualizar-unho.yml` con trabajos que nunca corren (`if: false`, nada va a `pop-os`): GitHub los lee igual al empezar, así que un workflow que no se puede leer hace fallar el CI del PR antes de mover la `v1`.
 - El CI de este repo, además, arranca y borra un Postgres de verdad con Docker (en la máquina de GitHub) y comprueba que no queda ni contenedor ni volumen; y prueba en un workflow reutilizable (`prueba-etiqueta.yml`) la forma de `runs-on` de `imagen.yml` (etiqueta por variable con valor de reserva).

@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Shared checks for every Unho repo.
-# Usage: check [--rapido | --sin-rapido | --base]   (run from the repo root, next to check.conf)
+# Usage: check [--rapido | --sin-rapido | --solo-integrados | --base]   (run from the repo root, next to check.conf)
 #   (none)        integrated checks + rapido.* + completo.*
 #   --rapido      integrated checks + rapido.*
 #   --sin-rapido  integrated checks + completo.*: after a squash merge whose code (the very same git
 #                 tree) already passed rapido.* in its pull request (bin/verde-del-pr.mjs). The
 #                 integrated checks still run: they also look at the commit (autoria), not only at
 #                 the code.
+#   --solo-integrados  only the integrated checks: on a push to main whose code (the very same git
+#                 tree) already passed the full check on develop under another commit (a develop→main
+#                 merge commit; bin/verde-de-develop.mjs). The code is the same, the commit is not.
 #   --base     only base.*: the commands that need a Postgres. They get it in PRUEBAS_PG_URL:
 #              with UNHO_CI_POSTGRES=docker a throwaway one (bin/postgres-ci, removed at the end);
 #              otherwise the PRUEBAS_PG_URL or ~/.unho/pg-dev.url that is already there.
@@ -18,6 +21,7 @@ MODO=completo
 case "${1:-}" in
   --rapido) MODO=rapido ;;
   --sin-rapido) MODO=sin-rapido ;;
+  --solo-integrados) MODO=solo-integrados ;;
   --base) MODO=base ;;
 esac
 CONF="${UNHO_CI_CONF:-check.conf}"
@@ -53,6 +57,7 @@ while IFS= read -r linea; do
   if [ "$tipo" = "rapido" ] && [ "$MODO" = "sin-rapido" ]; then continue; fi
   if [ "$tipo" = "base" ] && [ "$MODO" != "base" ]; then continue; fi
   if [ "$tipo" != "base" ] && [ "$MODO" = "base" ]; then continue; fi
+  if [ "$MODO" = "solo-integrados" ]; then continue; fi
   nombres+=("$nombre")
   comandos+=("$cmd")
 done < <(grep -E '^(rapido|completo|base)\.[a-z0-9-]+[[:space:]]*=' "$CONF")
@@ -60,6 +65,10 @@ done < <(grep -E '^(rapido|completo|base)\.[a-z0-9-]+[[:space:]]*=' "$CONF")
 if [ "${#nombres[@]}" -eq 0 ]; then
   if [ "$MODO" = base ]; then
     echo "✗ Se pidió --base y check.conf no tiene ninguna línea base.<nombre> = <comando>"
+  elif [ "$MODO" = solo-integrados ]; then
+    # Nothing commit-dependent to look at: the code itself already passed on develop.
+    echo "check.conf no pide checks integrados: no hay nada más que mirar."
+    exit 0
   else
     echo "✗ check.conf no pide ningún check"
   fi

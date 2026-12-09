@@ -160,6 +160,15 @@ printf 'version = v1\nintegrados = sin-bom\nrapido.uno = exit 1\ncompleto.dos = 
 espera 1 "--sin-rapido: un completo en rojo sigue en rojo" bash "$RAIZ/bin/check" --sin-rapido
 printf 'version = v1\nintegrados = sin-bom\nrapido.uno = exit 1\n' >check.conf
 espera 0 "--sin-rapido sin completos: solo los integrados" bash "$RAIZ/bin/check" --sin-rapido
+# --solo-integrados: main's merge commit whose very code already passed the full check on develop.
+printf 'version = v1\nintegrados = sin-bom autoria\nrapido.uno = touch rapido-corrio\ncompleto.dos = touch completo-corrio\nbase.tres = touch base-corrio\n' >check.conf
+espera 0 "--solo-integrados corre los integrados" env UNHO_CI_BASE=none bash "$RAIZ/bin/check" --solo-integrados
+comprueba "y nada más (ni rápidos, ni completos, ni de base)" bash -c '[ ! -e rapido-corrio ] && [ ! -e completo-corrio ] && [ ! -e base-corrio ] && grep -q "Checks (solo-integrados): sin-bom autoria$" "$0"' "$TMP/salida.log"
+git add -A && git commit -q -m "Merge branch develop" -m "Co-Authored-By: Claude <noreply@anthropic.com>"
+espera 1 "--solo-integrados: un commit nuevo que nombra a Claude sale en rojo (el código era el mismo, el commit no)" env UNHO_CI_BASE=HEAD~1 bash "$RAIZ/bin/check" --solo-integrados
+git reset -q --hard HEAD~1
+printf 'version = v1\nrapido.uno = exit 1\ncompleto.dos = exit 1\n' >check.conf
+espera 0 "--solo-integrados sin integrados: nada que mirar, en verde" bash "$RAIZ/bin/check" --solo-integrados
 printf 'version = v1\nrapido.lento = sleep 2\nrapido.otro = sleep 2\n' >check.conf
 inicio=$(date +%s)
 espera 0 "dos checks de 2 s" bash "$RAIZ/bin/check" --rapido
@@ -803,6 +812,7 @@ api_rutas() { # $1 = the runs (comma separated); then pairs: run id, its jobs (c
   shift
   {
     printf '{"%s/branches/develop":[%s,{"name":"develop"}],' "$R" "${CODIGO_DEVELOP:-200}"
+    printf '"%s/git/commits/%s":[200,{"sha":"%s","tree":{"sha":"%s"}}],' "$R" "$S" "$S" "$(printf '56%.0s' $(seq 1 20))"
     printf '"%s/actions/workflows/ci.yml/runs":[%s,{"workflow_runs":[%s]}]' "$R" "${CODIGO_RUNS:-200}" "$corridas"
     while [ $# -gt 1 ]; do printf ',"%s/actions/runs/%s/jobs":[200,{"jobs":[%s]}]' "$R" "$1" "$2"; shift 2; done
     printf '}'
@@ -938,6 +948,11 @@ comprueba "no reutiliza" entero
 pr_api "[$(corrida_pr 21)]" "{'/actions/runs/21/jobs': [$RAPIDO, $BASE_PR]}" "{301: \`$(registro_de "$ARBOL")\`, 302: \`$(registro_de "$ARBOL")\`}"
 espera 0 "verde del PR: con base, y el PR pasó los dos sobre el mismo código" verde_pr POSTGRES=true
 comprueba "reutiliza, y mira también el registro de «con base»" bash -c 'grep -qx "pr=7" "$0" && grep -q "^GET /repos/unho-hq/prueba/actions/jobs/302/logs " "$1"' "$SALIDA_VERDE" "$API/peticiones.log"
+comprueba "deja en su registro de qué ejecución es el «con base» que se salta (para main)" grep -qx "unho-ci-base-de=21" "$TMP/salida.log"
+comprueba "y el resumen dice que «con base» sale como saltado" grep -q "«con base» sale como «saltado»" "$RESUMEN"
+pr_api "[$(corrida_pr 21)]" "{'/actions/runs/21/jobs': [$RAPIDO]}" "{301: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde del PR: sin base, reutiliza" verde_pr
+comprueba "y no deja puntero de «con base»" bash -c 'grep -qx "pr=7" "$0" && ! grep -q "unho-ci-base-de" "$1"' "$SALIDA_VERDE" "$TMP/salida.log"
 pr_api "[$(corrida_pr 21)]" "{'/actions/runs/21/jobs': [$RAPIDO, $BASE_PR]}" "{301: \`$(registro_de "$ARBOL")\`, 302: \`$(registro_de "$OTRO_ARBOL")\`}"
 espera 0 "verde del PR: «con base» del PR sobre otro código" verde_pr POSTGRES=true
 comprueba "no reutiliza" entero
@@ -974,6 +989,103 @@ comprueba "se corre entero" entero
 espera 0 "verde del PR: sin saber qué workflow es" verde_pr FLUJO_REF=
 comprueba "no pregunta a GitHub y se corre entero" bash -c 'grep -qx "origen=" "$0" && [ ! -s "$1" ]' "$SALIDA_VERDE" "$API/peticiones.log"
 
+# A push to main of a NEW commit with the very tree develop checked (a develop→main merge commit:
+# web 0ac8056 = develop bd7efe2, 09-12-2026) reuses develop's green by tree (bin/verde-de-develop.mjs,
+# step 2), against the same fake GitHub API. The main commit is $S, its tree $ARBOL; develop's commit is
+# $D. The tree must be what develop's «completo» says in its log. And «con base» skipped on develop
+# (it reused its PR's green) only counts through the pointer in «completo»'s log, checked for real.
+D="$(printf 'd0%.0s' $(seq 1 20))"
+corrida_dev() { # $1 id, $2 tree of its head commit[, $3 sha, $4 event, $5 branch]
+  printf "{id: %s, head_sha: '%s', head_branch: '%s', event: '%s', status: 'completed', conclusion: 'success', head_commit: {id: '%s', tree_id: '%s'}, html_url: 'https://github.com/unho-hq/prueba/actions/runs/%s'}" \
+    "$1" "${3:-$D}" "${5:-develop}" "${4:-push}" "${3:-$D}" "$2" "$1"
+}
+dev_api() { # $1 = develop's runs (JS array), $2 = the runs' jobs (JS object), $3 = logs (JS object)
+  rutas_pr "{
+    '$R/branches/develop': [200, {name: 'develop'}],
+    '$R/git/commits/$S': [200, {sha: '$S', tree: {sha: '$ARBOL'}}],
+    '$R/actions/workflows/ci.yml/runs': [200, {workflow_runs: $1}],
+    ...Object.fromEntries(Object.entries($2).map(([k, v]) => ['$R' + k, [200, {jobs: v}]])),
+    ...Object.fromEntries(Object.entries($3).map(([k, v]) => ['$R/actions/jobs/' + k + '/logs', [${CODIGO_LOGS:-200}, v]])),
+  }"
+}
+COMPLETO_DEV="{id: 401, name: 'check / completo', conclusion: 'success'}"
+BASE_DEV="{id: 402, name: 'check / con base', conclusion: 'success'}"
+BASE_SALTADA="{id: 402, name: 'check / con base', conclusion: 'skipped'}"
+# «completo» of a develop run that reused its PR's «con base»: the pointer first (the script runs
+# before the checkout), then the tree.
+con_puntero() { printf '2026-12-09T10:00:00.0Z unho-ci-base-de=%s\n%s' "$2" "$(registro_de "$1")"; } # $1 tree, $2 run
+por_arbol() { grep -qx "origen=" "$SALIDA_VERDE" && grep -qx "origen_arbol=https://github.com/unho-hq/prueba/actions/runs/$1" "$SALIDA_VERDE" && grep -qx "ejecucion=$1" "$SALIDA_VERDE"; }
+
+dev_api "[$(corrida_dev 31 "$ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV]}" "{401: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde por árbol: otro commit de develop con el mismo código pasó el completo" verde
+comprueba "da origen_arbol= (no origen=) con esa ejecución" por_arbol 31
+comprueba "el resumen dice que es el mismo código y que corren los integrados" bash -c 'grep -q "Verde de develop (el mismo código), no se repite" "$0" && grep -q "solo corren los checks integrados" "$0" && grep -q "actions/runs/31" "$0"' "$RESUMEN"
+comprueba "pregunta por el árbol del commit, las de develop en verde y el registro del completo" bash -c 'grep -q "^GET /repos/unho-hq/prueba/git/commits/$1 Bearer token-de-prueba$" "$0" && grep -q "^GET /repos/unho-hq/prueba/actions/workflows/ci.yml/runs?branch=develop&status=success&per_page=50 " "$0" && grep -q "^GET /repos/unho-hq/prueba/actions/jobs/401/logs " "$0"' "$API/peticiones.log" "$S"
+dev_api "[$(corrida_dev 31 "$ARBOL"), $(corrida_dev 33 "$ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV], '/actions/runs/33/jobs': [$COMPLETO_DEV]}" "{401: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde por árbol: dos de develop con ese código" verde
+comprueba "se queda con la más nueva" por_arbol 33
+dev_api "[$(corrida_dev 31 "$ARBOL"), $(corrida_dev 11 "$ARBOL" "$S")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV], '/actions/runs/11/jobs': [$COMPLETO_DEV]}" "{401: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde por árbol: si el mismo commit también pasó en develop, gana el mismo commit" verde
+comprueba "da origen= (nada se repite) y no mira registros" bash -c 'grep -qx "origen=https://github.com/unho-hq/prueba/actions/runs/11" "$0" && grep -qx "origen_arbol=" "$0" && ! grep -q "/logs " "$1"' "$SALIDA_VERDE" "$API/peticiones.log"
+
+dev_api "[$(corrida_dev 31 "$ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV]}" "{401: \`$(registro_de "$OTRO_ARBOL")\`}"
+espera 0 "verde por árbol: el registro del completo dice otro árbol" verde
+comprueba "no reutiliza" entero
+dev_api "[$(corrida_dev 31 "$ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV]}" "{401: \`$(registro_de "$OTRO_ARBOL")$(registro_de "$ARBOL")\`}"
+espera 0 "verde por árbol: solo cuenta la primera línea del árbol" verde
+comprueba "no reutiliza" entero
+dev_api "[$(corrida_dev 31 "$ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV]}" "{401: '2026-12-09T10:00:05.0Z ✓ Todo en verde.'}"
+espera 0 "verde por árbol: un CI de develop anterior a 1.12.0 (su registro no dice el árbol)" verde
+comprueba "no reutiliza, y dice por qué" bash -c 'grep -qx "origen=" "$0" && grep -qx "origen_arbol=" "$0" && grep -q "CI anterior a 1.12.0" "$1"' "$SALIDA_VERDE" "$RESUMEN"
+dev_api "[$(corrida_dev 31 "$OTRO_ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV]}" "{401: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde por árbol: develop en verde, pero de otro código" verde
+comprueba "no reutiliza ni lee su registro, y dice por qué" bash -c 'grep -qx "origen_arbol=" "$0" && ! grep -q "/logs " "$1" && grep -q "ni ningún otro commit de \`develop\` con el mismo código" "$2"' "$SALIDA_VERDE" "$API/peticiones.log" "$RESUMEN"
+dev_api "[$(corrida_dev 31 "$ARBOL")]" "{'/actions/runs/31/jobs': [{id: 401, name: 'check / completo', conclusion: 'failure'}]}" "{401: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde por árbol: el completo de develop en rojo" verde
+comprueba "no reutiliza, y dice por qué" bash -c 'grep -qx "origen_arbol=" "$0" && grep -q "no tiene en verde el trabajo «completo»" "$1"' "$SALIDA_VERDE" "$RESUMEN"
+for caso in "pull_request develop|un pull request" "push main|una ejecución de main"; do
+  read -r evento rama <<<"${caso%%|*}"
+  dev_api "[$(corrida_dev 31 "$ARBOL" "$D" "$evento" "$rama")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV]}" "{401: \`$(registro_de "$ARBOL")\`}"
+  espera 0 "verde por árbol: ${caso#*|} con el mismo código no cuenta" verde
+  comprueba "  no reutiliza" entero
+done
+CODIGO_LOGS=403 dev_api "[$(corrida_dev 31 "$ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV]}" "{401: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde por árbol: sin poder leer el registro (403) no falla" verde
+comprueba "se corre entero y dice qué añadir" bash -c 'grep -qx "origen_arbol=" "$0" && grep -q "añade \`actions: read\`" "$1"' "$SALIDA_VERDE" "$RESUMEN"
+
+# With «con base».
+dev_api "[$(corrida_dev 31 "$ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV, $BASE_DEV]}" "{401: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde por árbol: con base, y develop pasó los dos" verde POSTGRES=true
+comprueba "reutiliza" por_arbol 31
+dev_api "[$(corrida_dev 31 "$ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV, {id: 402, name: 'check / con base', conclusion: 'failure'}]}" "{401: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde por árbol: con base en rojo en develop" verde POSTGRES=true
+comprueba "no reutiliza" entero
+dev_api "[$(corrida_dev 31 "$ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV, $BASE_SALTADA], '/actions/runs/21/jobs': [$RAPIDO, $BASE_PR]}" \
+  "{401: \`$(con_puntero "$ARBOL" 21)\`, 302: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde por árbol: «con base» saltado en develop porque ya pasó en su PR, sobre este código" verde POSTGRES=true
+comprueba "reutiliza, tras mirar el «con base» del PR y su registro" bash -c 'grep -qx "origen_arbol=https://github.com/unho-hq/prueba/actions/runs/31" "$0" && grep -q "^GET /repos/unho-hq/prueba/actions/runs/21/jobs" "$1" && grep -q "^GET /repos/unho-hq/prueba/actions/jobs/302/logs " "$1"' "$SALIDA_VERDE" "$API/peticiones.log"
+dev_api "[$(corrida_dev 31 "$ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV, $BASE_SALTADA], '/actions/runs/21/jobs': [$RAPIDO, $BASE_PR]}" \
+  "{401: \`$(con_puntero "$ARBOL" 21)\`, 302: \`$(registro_de "$OTRO_ARBOL")\`}"
+espera 0 "verde por árbol: el «con base» del PR al que apunta probó otro código" verde POSTGRES=true
+comprueba "no reutiliza" entero
+dev_api "[$(corrida_dev 31 "$ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV, $BASE_SALTADA], '/actions/runs/21/jobs': [$RAPIDO, {id: 302, name: 'check / con base', conclusion: 'failure'}]}" \
+  "{401: \`$(con_puntero "$ARBOL" 21)\`, 302: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde por árbol: el «con base» del PR al que apunta está en rojo" verde POSTGRES=true
+comprueba "no reutiliza" entero
+dev_api "[$(corrida_dev 31 "$ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV, $BASE_SALTADA], '/actions/runs/21/jobs': [$RAPIDO, $BASE_PR]}" \
+  "{401: \`$(registro_de "$ARBOL")\`, 302: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde por árbol: «con base» saltado en develop sin puntero (repo sin base en develop)" verde POSTGRES=true
+comprueba "no reutiliza" entero
+dev_api "[$(corrida_dev 31 "$ARBOL")]" "{'/actions/runs/31/jobs': [$COMPLETO_DEV, $BASE_SALTADA], '/actions/runs/21/jobs': [$RAPIDO, {id: 302, name: 'check / con base', conclusion: 'skipped'}]}" \
+  "{401: \`$(con_puntero "$ARBOL" 21)\`, 302: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde por árbol: el puntero lleva a otro «con base» saltado (nunca en cadena)" verde POSTGRES=true
+comprueba "no reutiliza" entero
+# The same pointer on the fast path (this very commit): hub's usual case once develop skips «con base».
+dev_api "[$(corrida_dev 11 "$ARBOL" "$S")]" "{'/actions/runs/11/jobs': [$COMPLETO_DEV, $BASE_SALTADA], '/actions/runs/21/jobs': [$RAPIDO, $BASE_PR]}" \
+  "{401: \`$(con_puntero "$ARBOL" 21)\`, 302: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde: el mismo commit, con «con base» saltado en develop porque ya pasó en su PR" verde POSTGRES=true
+comprueba "reutiliza (origen=), tras mirar el «con base» del PR" bash -c 'grep -qx "origen=https://github.com/unho-hq/prueba/actions/runs/11" "$0" && grep -q "^GET /repos/unho-hq/prueba/actions/jobs/302/logs " "$1" && grep -q "«con base» sale como «saltado»" "$2"' "$SALIDA_VERDE" "$API/peticiones.log" "$RESUMEN"
+
 # check.yml uses them only to skip work, never to turn red into green: on a push to main the whole
 # check (develop's green), on a push to develop only rapido.* and «con base» (the PR's green).
 CHECK_YML="$RAIZ/.github/workflows/check.yml"
@@ -981,8 +1093,11 @@ comprueba "check.yml no pide permisos (hereda los del ci.yml que lo llama)" bash
 comprueba "solo mira develop en un push a main, y se puede apagar" test "$(grep -c "if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.reutilizar" "$CHECK_YML")" = 1
 comprueba "solo mira el PR en un push a develop, y se puede apagar" test "$(grep -c "if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && inputs.reutilizar" "$CHECK_YML")" = 1
 comprueba "los scripts se bajan para main y develop" test "$(grep -c "if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && inputs.reutilizar" "$CHECK_YML")" = 3
-comprueba "el check y «con base» solo se saltan con un origen" bash -c 'grep -q "^        if: steps.verde.outputs.origen == .*$" "$0" && [ "$(grep -c "if: steps.verde.outputs.origen == ..\( &&\|$\)" "$0")" = 6 ] && [ "$(grep -c "if: needs.check.outputs.base_hecha == ..\( &&\|$\)" "$0")" = 6 ]' "$CHECK_YML"
+comprueba "el check solo se salta con un origen" bash -c 'grep -q "^        if: steps.verde.outputs.origen == .*$" "$0" && [ "$(grep -c "if: steps.verde.outputs.origen == ..\( &&\|$\)" "$0")" = 7 ]' "$CHECK_YML"
+comprueba "«con base» solo se salta entero cuando el check encontró su verde (y sin pasos a medias)" bash -c 'grep -qx "    if: inputs.postgres && needs.check.outputs.base_hecha == .." "$0" && [ "$(grep -c "base_hecha" "$0")" = 2 ] && ! grep -q "Ya en verde" "$0"' "$CHECK_YML"
+comprueba "base_hecha viene de develop (mismo commit o mismo árbol) o del PR" grep -qF "base_hecha: \${{ steps.verde.outputs.origen || steps.verde.outputs.origen_arbol || steps.pr.outputs.origen }}" "$CHECK_YML"
 comprueba "con el verde del PR corre --sin-rapido; si no, el completo" grep -q "run: bash ./check.sh \${{ github.event_name == 'pull_request' && '--rapido' || (steps.pr.outputs.origen != '' && '--sin-rapido' || '') }}" "$CHECK_YML"
+comprueba "con el verde de develop del mismo árbol: solo los integrados, de esta versión del CI y sin instalar nada" bash -c '[ "$(grep -c "if: steps.verde.outputs.origen == .. && steps.verde.outputs.origen_arbol == .. && (steps.pr.outputs.origen == .. || steps.arbol.outputs.completo == .si.) && hashFiles(" "$0")" = 3 ] && grep -qx "        if: steps.verde.outputs.origen == .. && steps.verde.outputs.origen_arbol == .." "$0" && grep -A5 "name: checks integrados" "$0" | grep -q "if: steps.verde.outputs.origen == .. && steps.verde.outputs.origen_arbol != ..$" && grep -qF "run: bash \"\$RUNNER_TEMP/unho-ci/bin/check\" --solo-integrados" "$0"' "$CHECK_YML"
 comprueba "los dos trabajos escriben su árbol justo tras su checkout" bash -c '[ "$(grep -c "echo \"unho-ci-arbol=\$(git rev-parse '"'"'HEAD^{tree}'"'"')\"" "$0")" = 2 ] && [ "$(grep -A4 "uses: actions/checkout@v5$" "$0" | grep -c "name: Árbol probado")" = 2 ]' "$CHECK_YML"
 comprueba "check.yml e imagen.yml bajan los scripts de la versión que se les da (de serie, v1)" bash -c 'for f in "$0" "$1"; do grep -q "^          ref: \${{ inputs.version }}$" "$f" && grep -A3 "^      version:$" "$f" | grep -q "default: v1$" && ! grep -q "^          ref: v1$" "$f" || exit 1; done' "$CHECK_YML" "$IMAGEN_YML"
 comprueba "la plantilla de ci.yml da actions: read y pull-requests: read" bash -c 'grep -q "^  contents: read$" "$0" && grep -q "^  actions: read$" "$0" && grep -q "^  pull-requests: read$" "$0"' "$RAIZ/plantilla/ci.yml"
