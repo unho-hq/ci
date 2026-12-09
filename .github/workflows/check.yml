@@ -49,7 +49,8 @@ jobs:
       pr: ${{ steps.pr.outputs.origen }}
       # «con base» already green for this code: where, and in which words.
       base_hecha: ${{ steps.verde.outputs.origen || steps.pr.outputs.origen }}
-      base_de: ${{ steps.verde.outputs.origen != '' && '`develop`' || format('el PR #{0}', steps.pr.outputs.pr) }}
+      # Quoted: unquoted, YAML reads « #» as the start of a comment and cuts the expression (v1.12.0).
+      base_de: "${{ steps.verde.outputs.origen != '' && '`develop`' || format('el PR #{0}', steps.pr.outputs.pr) }}"
     steps:
       - uses: actions/checkout@v5
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && inputs.reutilizar
