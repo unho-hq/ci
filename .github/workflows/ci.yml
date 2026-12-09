@@ -35,6 +35,9 @@ jobs:
       - name: Imagen con Docker y un registro de verdad (lo que hace el trabajo «imagen»)
         # A real registry:2 on this machine: main's build of a commit must not hide develop's one,
         # a re-run must not rebuild, and the digest given out must be the one the registry serves.
+        # main of a commit develop already built reuses develop's image: the same layers and the same
+        # build-time environment (ENV), its own manifest with unho.rama=main and the same unho.commit.
+        # A commit that only reaches main (no develop image) is built from the Dockerfile.
         run: |
           set -euo pipefail
           docker run -d --rm --name registro-prueba -p 127.0.0.1:5000:5000 registry:2 >/dev/null
@@ -42,7 +45,8 @@ jobs:
           for _ in $(seq 1 30); do curl -sf http://127.0.0.1:5000/v2/ >/dev/null && break; sleep 1; done
           app="$(mktemp -d)" && cd "$app" && git init -q -b main
           printf 'app: prueba\n' >unho.yaml
-          printf 'FROM scratch\nCOPY unho.yaml /unho.yaml\n' >Dockerfile
+          # Like the apps' Dockerfiles: a default APP_ENTORNO baked in (Ops gives the real one at start).
+          printf 'FROM scratch\nENV APP_ENTORNO=produccion\nCOPY unho.yaml /unho.yaml\n' >Dockerfile
           git add -A && git commit -q -m "feat: app"
           export COMMIT="$(git rev-parse HEAD)"
           subir() { RAMA="$1" GITHUB_OUTPUT="$1-$2.out" GITHUB_STEP_SUMMARY="$1-$2.md" bash "$GITHUB_WORKSPACE/bin/subir-imagen"; }
@@ -52,13 +56,16 @@ jobs:
           r=http://127.0.0.1:5000/v2/prueba
           acepta="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
           digest() { curl -sfI -H "Accept: $acepta" "$r/manifests/$1" | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: //p'; }
-          rama() { # the unho.rama label of a tag (single manifest, or the first real platform of an index)
+          manifiesto() { # the image manifest of a tag (single manifest, or the first real platform of an index)
             local m; m="$(curl -sf -H "Accept: $acepta" "$r/manifests/$1")"
             if [ "$(jq -r '.manifests // empty | length' <<<"$m")" != "" ]; then
               m="$(curl -sf -H "Accept: $acepta" "$r/manifests/$(jq -r '[.manifests[] | select(.platform.os != "unknown")][0].digest' <<<"$m")")"
             fi
-            curl -sfL "$r/blobs/$(jq -r .config.digest <<<"$m")" | jq -r '.config.Labels["unho.rama"]'
+            printf '%s' "$m"
           }
+          configuracion() { curl -sfL "$r/blobs/$(manifiesto "$1" | jq -r .config.digest)" | jq -c .config; }
+          etiqueta() { configuracion "$1" | jq -r --arg k "$2" '.Labels[$k] // ""'; }
+          capas() { manifiesto "$1" | jq -c '[.layers[].digest]'; }
           salida() { sed -n 's/^imagen=127\.0\.0\.1:5000\/prueba@//p' "$1"; }
           curl -s "$r/tags/list"; echo
           dev="$(digest "$COMMIT-develop")" main="$(digest "$COMMIT-main")"
@@ -69,6 +76,27 @@ jobs:
           [ "$(salida develop-2.out)" = "$dev" ] || fallo "volver a lanzar develop ha cambiado su imagen"
           grep -q "Ya estaba en el registro" develop-2.md || fallo "volver a lanzar develop ha vuelto a construir"
           [ "$(digest "$COMMIT")" = "$main" ] || fallo "<commit> no es la imagen de main"
-          [ "$(rama "$COMMIT-develop")" = develop ] && [ "$(rama "$COMMIT-main")" = main ] && [ "$(rama "$COMMIT")" = main ] || fallo "las etiquetas unho.rama no cuadran"
+          [ "$(etiqueta "$COMMIT-develop" unho.rama)" = develop ] && [ "$(etiqueta "$COMMIT-main" unho.rama)" = main ] && [ "$(etiqueta "$COMMIT" unho.rama)" = main ] || fallo "las etiquetas unho.rama no cuadran"
           [ "$(docker image inspect --format '{{index .RepoDigests 0}}' "127.0.0.1:5000/prueba:$COMMIT-develop")" = "127.0.0.1:5000/prueba@$dev" ] || fallo "docker y el registro no dan el mismo digest"
           echo "main no esconde la imagen de develop del mismo commit: $dev (develop) y $main (main)."
+
+          # main reused develop's image instead of building it again.
+          cat main-1.md
+          grep -q "Reutiliza la imagen de develop" main-1.md || fallo "main ha vuelto a construir la imagen en lugar de reutilizar la de develop"
+          capas_dev="$(capas "$COMMIT-develop")"
+          [ -n "$capas_dev" ] && [ "$capas_dev" != "[]" ] && [ "$(capas "$COMMIT-main")" = "$capas_dev" ] || fallo "main no tiene las mismas capas que develop"
+          [ "$(etiqueta "$COMMIT-main" unho.commit)" = "$COMMIT" ] && [ "$(etiqueta "$COMMIT-main" unho.app)" = prueba ] || fallo "main ha perdido unho.commit o unho.app"
+          [ "$(configuracion "$COMMIT-main" | jq -c .Env)" = "$(configuracion "$COMMIT-develop" | jq -c .Env)" ] || fallo "main no tiene el mismo entorno de construcción (ENV) que develop"
+          configuracion "$COMMIT-main" | jq -e '.Env | index("APP_ENTORNO=produccion")' >/dev/null || fallo "main ha perdido APP_ENTORNO=produccion"
+          [ "$(configuracion "$COMMIT-main" | jq -c '.Labels | del(.["unho.rama"])')" = "$(configuracion "$COMMIT-develop" | jq -c '.Labels | del(.["unho.rama"])')" ] || fallo "main tiene otras etiquetas que develop además de unho.rama"
+          echo "main reutiliza las capas de develop ($capas_dev) con unho.rama=main y unho.commit=$COMMIT."
+
+          # A commit that only reaches main: no develop image, so it is built from the Dockerfile.
+          git commit -q --allow-empty -m "fix: solo en main"
+          export COMMIT="$(git rev-parse HEAD)"
+          subir main 2
+          cat main-2.md
+          grep -q "Construida entera: no había imagen de \`develop\`" main-2.md || fallo "sin imagen de develop, main no dice que la construye entera"
+          [ "$(etiqueta "$COMMIT-main" unho.rama)" = main ] && [ "$(etiqueta "$COMMIT-main" unho.commit)" = "$COMMIT" ] || fallo "la de main construida entera no tiene sus etiquetas"
+          [ "$(salida main-2.out)" = "$(digest "$COMMIT-main")" ] && [ "$(digest "$COMMIT")" = "$(digest "$COMMIT-main")" ] || fallo "la de main construida entera no da su digest o no está en <commit>"
+          echo "Sin imagen de develop, main la construye entera."

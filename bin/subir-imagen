@@ -21,6 +21,18 @@
 #                          rebuilt by its re-run.
 # Every image carries the labels unho.app, unho.commit and unho.rama (the exact branch name).
 #
+# main reuses develop's image (since 1.10.0). When Ops takes develop to production, main is the very
+# commit develop built and tested, so if <commit>-develop is in the registry main's image is
+#   FROM <registro>/<app>@<develop's digest>
+#   LABEL unho.rama=main
+# the same layers that ran in development, unho.app and unho.commit as they were, plus that label;
+# still an image of its own with unho.rama=main (<commit>-main and <commit>), so Ops' production
+# lookup works as before. Only when develop's image says the same app and commit; anything else (no
+# develop image, it cannot be pulled, a label does not match, UNHO_CI_REUTILIZAR=no) builds from the
+# Dockerfile as before. Safe because nothing of the environment is baked at build time: no
+# --build-arg is passed, and Ops gives the entorno and the version (APP_ENTORNO, APP_VERSION) when it
+# starts the app.
+#
 # Exit codes: 0 pushed (or already there), 1 build, push or registry failed, 2 misconfigured.
 #
 # Environment:
@@ -30,6 +42,7 @@
 #   UNHO_CI_REGISTRO_URL   the registry's HTTP address (default http://$REGISTRO)
 #   GITHUB_OUTPUT          gets imagen=<registro>/<app>@sha256:… and etiqueta=<registro>/<app>:<tag>
 #   GITHUB_STEP_SUMMARY    where the summary goes (optional)
+#   UNHO_CI_REUTILIZAR     «no»: main always builds from the Dockerfile (default: reuse develop's)
 #   UNHO_CI_DOCKER, UNHO_CI_CURL   docker and curl to use (tests)
 # Runs in the app's folder (unho.yaml and Dockerfile).
 set -uo pipefail
@@ -103,17 +116,52 @@ case "$rama" in
   *) if hay "$commit"; then comun=no; else comun=si; fi ;;
 esac
 
-# --network host: npm reaches the home registry on Tailscale while building.
-"$DOCKER" build --network host --label "unho.app=$app" --label "unho.commit=$commit" --label "unho.rama=$rama" -t "$ref_rama" . ||
-  mal "La imagen no se ha podido construir." 1
+# A label of a local image or reference (empty when it has none).
+etiqueta() { "$DOCKER" image inspect --format "{{index .Config.Labels \"$2\"}}" "$1" 2>/dev/null; }
+
+# main: develop's image of this commit plus the label unho.rama=main (see the header). 0 done; 1 not
+# possible, why in $por_que, and the caller builds from the Dockerfile.
+de_develop="" por_que=""
+reutilizar_develop() {
+  local base
+  if [ "${UNHO_CI_REUTILIZAR:-si}" = no ]; then por_que="se ha pedido construirla siempre (\`reutilizar: false\`)."; return 1; fi
+  if ! hay "$commit-develop"; then por_que="no había imagen de \`develop\` de este commit."; return 1; fi
+  if [ -z "$digest" ]; then por_que="el registro no dice el digest de \`$app:$commit-develop\`."; return 1; fi
+  base="$registro/$app@$digest"
+  if ! "$DOCKER" pull -q "$base" >/dev/null; then por_que="no se ha podido bajar la de \`develop\` (\`$base\`)."; return 1; fi
+  if [ "$(etiqueta "$base" unho.app)" != "$app" ] || [ "$(etiqueta "$base" unho.commit)" != "$commit" ]; then
+    por_que="la de \`develop\` no dice ser de \`$app\` y de este commit (etiquetas unho.app y unho.commit)."
+    return 1
+  fi
+  if ! printf 'FROM %s\nLABEL unho.rama=main\n' "$base" | "$DOCKER" build -t "$ref_rama" -; then
+    por_que="no se ha podido hacer encima de la de \`develop\`."
+    return 1
+  fi
+  if [ "$(etiqueta "$ref_rama" unho.rama)" != main ] || [ "$(etiqueta "$ref_rama" unho.commit)" != "$commit" ] || [ "$(etiqueta "$ref_rama" unho.app)" != "$app" ]; then
+    por_que="la hecha encima de la de \`develop\` no lleva bien sus etiquetas."
+    return 1
+  fi
+  de_develop="${base#*@}"
+}
+
+if [ "$rama" = main ] && reutilizar_develop; then
+  echo "Reutiliza la imagen de develop: $registro/$app@$de_develop (+ LABEL unho.rama=main)."
+else
+  [ -n "$por_que" ] && echo "Se construye entera: $por_que"
+  # --network host: npm reaches the home registry on Tailscale while building.
+  "$DOCKER" build --network host --label "unho.app=$app" --label "unho.commit=$commit" --label "unho.rama=$rama" -t "$ref_rama" . ||
+    mal "La imagen no se ha podido construir." 1
+fi
 if [ "$comun" = si ]; then
   { "$DOCKER" tag "$ref_rama" "$ref_comun" && "$DOCKER" push -q "$ref_comun"; } || mal "No se ha podido subir $app:$commit al registro." 1
 fi
 "$DOCKER" push -q "$ref_rama" || mal "No se ha podido subir $app:$tag_rama al registro." 1
 
 existe "$tag_rama" && [ -n "$digest" ] || mal "Subida, pero el registro no devuelve $app:$tag_rama con su digest." 1
-if [ "$comun" = si ]; then
-  terminar "Etiquetas: \`$app:$tag_rama\` y \`$app:$commit\`."
+if [ -n "$de_develop" ]; then
+  terminar "**Reutiliza la imagen de develop** \`$registro/$app@$de_develop\` (\`$app:$commit-develop\`): las mismas capas que se probaron en desarrollo, más la etiqueta \`unho.rama=main\`; no se ha vuelto a construir. Etiquetas: \`$app:$tag_rama\` y \`$app:$commit\`."
+elif [ "$comun" = si ]; then
+  terminar "Etiquetas: \`$app:$tag_rama\` y \`$app:$commit\`.${por_que:+ Construida entera: $por_que}"
 elif [ "$rama" = develop ]; then
   terminar "Etiqueta: \`$app:$tag_rama\`. \`$app:$commit\` se queda como estaba: es la imagen de main de ese commit."
 else

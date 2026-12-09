@@ -12,6 +12,10 @@ El CI común del ecosistema Unho (§12.6 del mapa). Todos los repos pasan los mi
 
 Los checks corren **en paralelo**; un push nuevo a la misma rama cancela la ejecución vieja.
 
+**Llevar a producción no repite el completo (desde v1.10.0).** Ops lleva `develop` a producción poniendo `main` en ese mismo commit, que ya pasó el completo (y «con base», si lo usa) en `develop`. En un push a `main`, el primer paso (`bin/verde-de-develop.mjs`) busca con el token del propio workflow una ejecución del mismo `ci.yml`, en `develop`, de ese commit, por push o lanzada a mano (nunca un PR: ese es el rápido), en verde y con el trabajo «completo» (y «con base») en verde. Si la encuentra, «completo» y «con base» acaban en verde en segundos sin volver a correr, y su resumen dice **«✓ Verde de develop, no se repite»** con el enlace a esa ejecución. Si no hay, no está en verde o no se puede leer, corre entero como siempre y el resumen dice por qué. Nunca convierte un rojo en verde: solo pasa el verde de `develop`. Para correrlo siempre: `with: { reutilizar: false }`.
+
+Para leer las ejecuciones, el `ci.yml` del repo tiene que dar **`actions: read`** (además de `contents: read`; la plantilla ya lo trae). `check.yml` no pide permisos a propósito: un workflow reutilizable no puede pedir más de lo que le da quien lo llama (el CI ni arrancaría), así que hereda los del `ci.yml`. Sin `actions: read`, todo sigue como antes y el resumen dice qué añadir. Las librerías (sin `develop`) corren entero sin más.
+
 **Códigos de salida:** 0 todo verde · 1 el código tiene algo que arreglar · 2 el CI está mal montado.
 
 ## Checks integrados (`checks/`)
@@ -115,6 +119,19 @@ En cada pull request también se construye la imagen del commit de la rama, para
 
 **Por qué.** Al llevar develop a producción, Ops pone `main` en el mismo commit de `develop`, y la imagen de `main` de ese commit pisaba la etiqueta `<commit>` que había dejado `develop`: la imagen de `develop` desaparecía de la lista de Ops («no está en el registro» al ponerla en desarrollo) y el vigía llevó desarrollo hacia atrás (07-12-2026). Ahora la de `develop` sigue en `<commit>-develop`; para que Ops la vea, Ops tiene que leer también las etiquetas `<commit>-<rama>` (hasta entonces Ops funciona igual que antes).
 
+**`main` reutiliza la imagen de `develop` (desde v1.10.0).** Al llevar a producción, `main` es exactamente el commit que `develop` ya construyó y probó. Si en el registro está `<commit>-develop`, la imagen de `main` no se vuelve a construir: es
+
+```dockerfile
+FROM <registro>/<app>@<digest de la de develop>
+LABEL unho.rama=main
+```
+
+Las mismas capas que corrieron en desarrollo, con `unho.app` y `unho.commit` como estaban, más esa etiqueta. Sigue siendo una imagen propia con `unho.rama=main`, subida con las mismas reglas (`<commit>-main` una vez, `<commit>` la de `main`), así que Ops la encuentra igual para producción. Antes de usarla mira que la de `develop` diga ser de esa app y ese commit, y que la nueva lleve bien sus tres etiquetas. Si falta la de `develop`, no se puede bajar o algo no cuadra, se construye entera como antes, y el resumen dice por qué. Para hacerlo siempre desde el `Dockerfile`: `with: { reutilizar: false }`.
+
+Es seguro porque **nada del entorno se hornea al construir**: `subir-imagen` no pasa ningún `--build-arg`, los `Dockerfile` de las apps no tienen `ARG`, y el entorno y la versión (`APP_ENTORNO`, `APP_VERSION`) los pone Ops al arrancar. Una app que algún día hornee algo que dependa de la rama tiene que llamar al workflow con `reutilizar: false` (o, mejor, leerlo al arrancar).
+
+Tras fusionar un PR a `develop` (squash) la imagen se sigue construyendo: el commit fusionado es nuevo, y reutilizar la del PR exigiría saber qué PR era (leer los PR con permisos que hoy no se dan, o fiarse del «(#N)» del mensaje), cambiar su `unho.commit` a un commit del que no salió, y a menudo la del PR aún no está cuando se fusiona.
+
 `actualizar-unho` construye la imagen del commit que sube con el mismo script. Ninguno de los dos borra nada del registro.
 
 Si la app no está en la raíz del repo (Ops vive en `consola/`), se le pasa la carpeta:
@@ -131,9 +148,9 @@ jobs:
 
 Es **público**: así cualquier repo privado lo baja y llama a su workflow sin claves. No tiene secretos, solo los checks. Su propio CI corre en las máquinas de GitHub, nunca en `pop-os`.
 
-- `bash tests/probar.sh`: 151 pruebas con repos de usar y tirar (las de Postgres y las de la imagen, con un `docker`, un `curl` y un registro falsos que apuntan cada llamada).
+- `bash tests/probar.sh`: 219 pruebas con repos de usar y tirar (las de Postgres y las de la imagen, con un `docker`, un `curl` y un registro falsos que apuntan cada llamada; las de «verde de develop», con un GitHub falso que apunta cada petición).
 - El CI de este repo, además, arranca y borra un Postgres de verdad con Docker (en la máquina de GitHub) y comprueba que no queda ni contenedor ni volumen.
-- Y construye y sube imágenes de `develop` y de `main` del mismo commit a un registro de verdad (`registry:2`, en la máquina de GitHub) con `bin/subir-imagen`, y comprueba que `main` no esconde la de `develop`.
+- Y construye y sube imágenes de `develop` y de `main` del mismo commit a un registro de verdad (`registry:2`, en la máquina de GitHub) con `bin/subir-imagen`, y comprueba que `main` no esconde la de `develop`, que la de `main` reutiliza las capas de la de `develop` con `unho.rama=main`, el mismo `unho.commit` y el mismo `ENV`, y que un commit que solo llega a `main` se construye entero.
 - Publicar: PR → merge → mover la tag `v1` (y crear `v1.x.y`).
 
 **Pendiente (paso 6, con los paquetes):** la configuración compartida de Renovate.
