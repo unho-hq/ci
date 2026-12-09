@@ -43,7 +43,9 @@
 #   GITHUB_OUTPUT          gets imagen=<registro>/<app>@sha256:… and etiqueta=<registro>/<app>:<tag>
 #   GITHUB_STEP_SUMMARY    where the summary goes (optional)
 #   UNHO_CI_REUTILIZAR     «no»: main always builds from the Dockerfile (default: reuse develop's)
-#   UNHO_CI_DOCKER, UNHO_CI_CURL   docker and curl to use (tests)
+#   UNHO_CI_CERROJOS       folder of the per app+commit lock files (default /tmp, shared by all runners)
+#   UNHO_CI_CERROJO_ESPERA seconds to wait for another job of the same commit (default 1500)
+#   UNHO_CI_DOCKER, UNHO_CI_CURL, UNHO_CI_FLOCK   docker, curl and flock to use (tests)
 # Runs in the app's folder (unho.yaml and Dockerfile).
 set -uo pipefail
 
@@ -69,6 +71,27 @@ sufijo="$(printf '%s' "$rama" | tr -c 'A-Za-z0-9_.-' '-' | cut -c1-87)"
 tag_rama="$commit-$sufijo"
 ref_rama="$registro/$app:$tag_rama"
 ref_comun="$registro/$app:$commit"
+
+# One job at a time per app and commit on this machine (all its runners), from the first look at the
+# registry to the last push: «look, build, push» is not atomic, and two jobs of the same commit at
+# once (two runners; actualizar-unho's image and the imagen job of the CI it starts; develop and main
+# of a promotion) would both build and push, overwriting the «written once» <commit>-<rama> and
+# racing on <commit>. The second one waits, then looks again and finds the image already there.
+# flock on a file in a folder every runner user shares (/tmp): the kernel lets go of the lock when
+# the job ends, even if it is killed. The file is never deleted (deleting a lock file is racy).
+cerrojo="${UNHO_CI_CERROJOS:-/tmp}/unho-ci-imagen-$app-$commit.lock"
+if ! command -v "${UNHO_CI_FLOCK:-flock}" >/dev/null 2>&1; then
+  echo "Sin flock en esta máquina: no se espera a otras subidas de la misma imagen." >&2
+elif ! { (umask 000 && : >>"$cerrojo") 2>/dev/null; exec 9<"$cerrojo"; } 2>/dev/null; then
+  echo "No se puede abrir $cerrojo: no se espera a otras subidas de la misma imagen." >&2
+elif ! "${UNHO_CI_FLOCK:-flock}" -n 9; then
+  echo "Otra subida de $app ${commit:0:7} está en marcha en esta máquina: se espera a que acabe."
+  "${UNHO_CI_FLOCK:-flock}" -w "${UNHO_CI_CERROJO_ESPERA:-1500}" 9 ||
+    mal "Otra subida de la imagen de este commit lleva demasiado en marcha en esta máquina: no se construye nada." 1
+  resumen "Esperó a otra subida de la imagen de este commit en esta máquina."
+fi
+# Docker never gets the lock's descriptor (a helper it leaves behind must not keep the lock).
+docker_() { "$DOCKER" "$@" 9<&-; }
 
 ACEPTA="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
 cabeceras="$(mktemp)"
@@ -117,7 +140,7 @@ case "$rama" in
 esac
 
 # A label of a local image or reference (empty when it has none).
-etiqueta() { "$DOCKER" image inspect --format "{{index .Config.Labels \"$2\"}}" "$1" 2>/dev/null; }
+etiqueta() { docker_ image inspect --format "{{index .Config.Labels \"$2\"}}" "$1" 2>/dev/null; }
 
 # main: develop's image of this commit plus the label unho.rama=main (see the header). 0 done; 1 not
 # possible, why in $por_que, and the caller builds from the Dockerfile.
@@ -128,12 +151,12 @@ reutilizar_develop() {
   if ! hay "$commit-develop"; then por_que="no había imagen de \`develop\` de este commit."; return 1; fi
   if [ -z "$digest" ]; then por_que="el registro no dice el digest de \`$app:$commit-develop\`."; return 1; fi
   base="$registro/$app@$digest"
-  if ! "$DOCKER" pull -q "$base" >/dev/null; then por_que="no se ha podido bajar la de \`develop\` (\`$base\`)."; return 1; fi
+  if ! docker_ pull -q "$base" >/dev/null; then por_que="no se ha podido bajar la de \`develop\` (\`$base\`)."; return 1; fi
   if [ "$(etiqueta "$base" unho.app)" != "$app" ] || [ "$(etiqueta "$base" unho.commit)" != "$commit" ]; then
     por_que="la de \`develop\` no dice ser de \`$app\` y de este commit (etiquetas unho.app y unho.commit)."
     return 1
   fi
-  if ! printf 'FROM %s\nLABEL unho.rama=main\n' "$base" | "$DOCKER" build -t "$ref_rama" -; then
+  if ! printf 'FROM %s\nLABEL unho.rama=main\n' "$base" | docker_ build -t "$ref_rama" -; then
     por_que="no se ha podido hacer encima de la de \`develop\`."
     return 1
   fi
@@ -149,13 +172,13 @@ if [ "$rama" = main ] && reutilizar_develop; then
 else
   [ -n "$por_que" ] && echo "Se construye entera: $por_que"
   # --network host: npm reaches the home registry on Tailscale while building.
-  "$DOCKER" build --network host --label "unho.app=$app" --label "unho.commit=$commit" --label "unho.rama=$rama" -t "$ref_rama" . ||
+  docker_ build --network host --label "unho.app=$app" --label "unho.commit=$commit" --label "unho.rama=$rama" -t "$ref_rama" . ||
     mal "La imagen no se ha podido construir." 1
 fi
 if [ "$comun" = si ]; then
-  { "$DOCKER" tag "$ref_rama" "$ref_comun" && "$DOCKER" push -q "$ref_comun"; } || mal "No se ha podido subir $app:$commit al registro." 1
+  { docker_ tag "$ref_rama" "$ref_comun" && docker_ push -q "$ref_comun"; } || mal "No se ha podido subir $app:$commit al registro." 1
 fi
-"$DOCKER" push -q "$ref_rama" || mal "No se ha podido subir $app:$tag_rama al registro." 1
+docker_ push -q "$ref_rama" || mal "No se ha podido subir $app:$tag_rama al registro." 1
 
 existe "$tag_rama" && [ -n "$digest" ] || mal "Subida, pero el registro no devuelve $app:$tag_rama con su digest." 1
 if [ -n "$de_develop" ]; then

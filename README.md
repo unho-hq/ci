@@ -134,6 +134,10 @@ Tras fusionar un PR a `develop` (squash) la imagen se sigue construyendo: el com
 
 `actualizar-unho` construye la imagen del commit que sube con el mismo script. Ninguno de los dos borra nada del registro.
 
+**Una subida a la vez por app y commit (desde v1.11.0).** «Mirar el registro, construir, subir» no es atómico: con dos runners en `pop-os`, dos trabajos del mismo commit a la vez (la imagen de `actualizar-unho` y la del CI que lanza, o `develop` y `main` de una promoción) construían y subían los dos, y pisaban `<commit>-<rama>` (que se escribe una vez) o se peleaban por `<commit>`. Ahora `subir-imagen` coge un cerrojo (`flock`) en `/tmp/unho-ci-imagen-<app>-<commit>.lock`, que comparten todos los runners de la máquina, antes de mirar el registro, y lo suelta al acabar (también si el trabajo muere). El segundo espera (lo dice en su registro y en el resumen), vuelve a mirar y da la imagen que ya está, sin construir. Si espera más de 25 minutos, falla sin construir nada. Sin `flock` en la máquina, construye igual y lo dice. Los ficheros del cerrojo no se borran (borrarlos abre otra carrera); son de 0 bytes y `/tmp` se vacía al reiniciar.
+
+Por lo mismo, el `check` ya no hace `pnpm config set store-dir` (escribía el fichero de configuración global, compartido por todos los runners): el almacén de pnpm se da con la variable `npm_config_store_dir`.
+
 Si la app no está en la raíz del repo (Ops vive en `consola/`), se le pasa la carpeta:
 
 ```yaml
@@ -148,7 +152,7 @@ jobs:
 
 Es **público**: así cualquier repo privado lo baja y llama a su workflow sin claves. No tiene secretos, solo los checks. Su propio CI corre en las máquinas de GitHub, nunca en `pop-os`.
 
-- `bash tests/probar.sh`: 219 pruebas con repos de usar y tirar (las de Postgres y las de la imagen, con un `docker`, un `curl` y un registro falsos que apuntan cada llamada; las de «verde de develop», con un GitHub falso que apunta cada petición).
+- `bash tests/probar.sh`: 229 pruebas (222 donde no hay `flock`, como Git Bash en Windows) con repos de usar y tirar (las de Postgres y las de la imagen, con un `docker`, un `curl` y un registro falsos que apuntan cada llamada; las de «verde de develop», con un GitHub falso que apunta cada petición).
 - El CI de este repo, además, arranca y borra un Postgres de verdad con Docker (en la máquina de GitHub) y comprueba que no queda ni contenedor ni volumen.
 - Y construye y sube imágenes de `develop` y de `main` del mismo commit a un registro de verdad (`registry:2`, en la máquina de GitHub) con `bin/subir-imagen`, y comprueba que `main` no esconde la de `develop`, que la de `main` reutiliza las capas de la de `develop` con `unho.rama=main`, el mismo `unho.commit` y el mismo `ENV`, y que un commit que solo llega a `main` se construye entero.
 - Publicar: PR → merge → mover la tag `v1` (y crear `v1.x.y`).

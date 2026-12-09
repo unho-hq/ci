@@ -450,6 +450,7 @@ id_de() { # a reference (<repo>@sha256:<id> or a local tag) → its id
 case "$1" in
   build)
     [ -n "${FALSO_BUILD_FALLA:-}" ] && exit 1
+    sleep "${FALSO_BUILD_ESPERA:-0}"
     ref="" previo="" etiquetas=()
     for a in "$@"; do
       [ "$previo" = "-t" ] && ref="$a"
@@ -521,8 +522,10 @@ subir_imagen() { # $1 = branch; extra env as VAR=value arguments
   shift
   : >"$RESUMEN" && : >"$SALIDA_IMG" && : >"$FALSO/imagen-llamadas.log"
   env UNHO_CI_DOCKER="$FALSO/docker-imagen" UNHO_CI_CURL="$FALSO/curl-registro" GITHUB_OUTPUT="$SALIDA_IMG" \
-    GITHUB_STEP_SUMMARY="$RESUMEN" COMMIT="$C" RAMA="$r" "$@" bash "$RAIZ/bin/subir-imagen"
+    GITHUB_STEP_SUMMARY="$RESUMEN" COMMIT="$C" RAMA="$r" UNHO_CI_CERROJOS="$CERROJOS" "$@" bash "$RAIZ/bin/subir-imagen"
 }
+CERROJOS="$TMP/cerrojos"
+mkdir -p "$CERROJOS"
 en_registro() { cat "$FALSO/registro/prueba/$1" 2>/dev/null; } # $1 = tag → its digest
 
 espera 0 "imagen: develop construye y sube <commit>-develop y <commit>" subir_imagen develop
@@ -606,6 +609,44 @@ espera 0 "imagen: una rama con caracteres raros" subir_imagen "Feat/ñu raro+x"
 comprueba "su etiqueta solo lleva caracteres válidos" bash -c 'grep -q "^etiqueta=127.0.0.1:5000/prueba:$C-Feat-[-]*u-raro-x$" "$0"' "$SALIDA_IMG"
 espera 0 "imagen: una rama de 200 caracteres" subir_imagen "feat/$(printf 'a%.0s' $(seq 1 195))"
 comprueba "su etiqueta no pasa de 128 caracteres" bash -c 't="$(sed -n "s/^etiqueta=[^:]*:[^:]*://p" "$0")"; [ "${#t}" = 128 ] && [[ "$t" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]' "$SALIDA_IMG"
+
+# Two jobs of the same commit at once (two runners on the machine): one builds, the other waits for
+# the lock, looks again and gives the same image. Needs flock (Linux: the runner and this repo's CI;
+# Git Bash on Windows has none, so it is skipped there).
+if command -v flock >/dev/null 2>&1; then
+  git commit -q --allow-empty -m "fix: a la vez" && C="$(git rev-parse HEAD)"
+  : >"$FALSO/imagen-llamadas.log"
+  a_la_vez() { # $1 = name of this job's files
+    env UNHO_CI_DOCKER="$FALSO/docker-imagen" UNHO_CI_CURL="$FALSO/curl-registro" GITHUB_OUTPUT="$TMP/vez-$1.out" \
+      GITHUB_STEP_SUMMARY="$TMP/vez-$1.md" COMMIT="$C" RAMA=develop UNHO_CI_CERROJOS="$CERROJOS" FALSO_BUILD_ESPERA=2 \
+      bash "$RAIZ/bin/subir-imagen" >"$TMP/vez-$1.log" 2>&1
+  }
+  a_la_vez 1 &
+  p1=$!
+  a_la_vez 2 &
+  p2=$!
+  wait "$p1"
+  r1=$?
+  wait "$p2"
+  r2=$?
+  comprueba "imagen: dos trabajos del mismo commit a la vez acaban bien" test "$r1$r2" = 00
+  comprueba "una sola construcción y una sola subida de <commit>-develop" bash -c '[ "$(grep -c "^build" "$0")" = 1 ] && [ "$(grep -c "^push -q 127.0.0.1:5000/prueba:$C-develop$" "$0")" = 1 ]' "$FALSO/imagen-llamadas.log"
+  comprueba "los dos dan la misma imagen, la que está en el registro" bash -c 'd="$(cat "$3/$C-develop")"; grep -qx "imagen=127.0.0.1:5000/prueba@$d" "$0" && grep -qx "imagen=127.0.0.1:5000/prueba@$d" "$1" && [ "$(cat "$3/$C")" = "$d" ]' "$TMP/vez-1.out" "$TMP/vez-2.out" "$TMP/vez-1.md" "$FALSO/registro/prueba"
+  comprueba "el segundo esperó y la encontró ya subida" bash -c 'cat "$0" "$1" | grep -q "se espera a que acabe" && cat "$2" "$3" | grep -q "Ya estaba en el registro"' "$TMP/vez-1.log" "$TMP/vez-2.log" "$TMP/vez-1.md" "$TMP/vez-2.md"
+  git commit -q --allow-empty -m "fix: cerrojo ocupado" && C="$(git rev-parse HEAD)"
+  ( flock 9 && sleep 4 ) 9<>"$CERROJOS/unho-ci-imagen-prueba-$C.lock" &
+  p1=$!
+  sleep 1
+  espera 1 "imagen: si otra subida del mismo commit no acaba a tiempo, falla sin construir" subir_imagen develop UNHO_CI_CERROJO_ESPERA=1
+  comprueba "ni construye ni sube, y lo dice" bash -c '! grep -Eq "^(build|push)" "$0" && grep -q "lleva demasiado en marcha" "$1"' "$FALSO/imagen-llamadas.log" "$RESUMEN"
+  wait "$p1"
+  espera 0 "imagen: libre el cerrojo, la construye" subir_imagen develop
+else
+  echo "# sin flock en esta máquina: se saltan las pruebas del cerrojo (corren en el CI de este repo)"
+fi
+espera 0 "imagen: sin flock, construye igual (y lo dice)" subir_imagen develop UNHO_CI_FLOCK=no-hay-flock
+comprueba "y lo dice" grep -q "Sin flock en esta máquina" "$TMP/salida.log"
+comprueba "check.yml no escribe la configuración global de pnpm (runners en paralelo)" bash -c '! grep -q "run: .*pnpm config set" "$0" && [ "$(grep -c "npm_config_store_dir=\$HOME/.cache/pnpm-store" "$0")" = 2 ]' "$RAIZ/.github/workflows/check.yml"
 
 # Failures: nothing is pushed at random.
 git commit -q --allow-empty -m "fix: fallos" && C="$(git rev-parse HEAD)"

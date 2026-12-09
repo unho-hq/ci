@@ -73,7 +73,9 @@ jobs:
           node-version: 22
       - name: pnpm
         if: steps.verde.outputs.origen == '' && hashFiles('pnpm-lock.yaml') != ''
-        run: corepack enable && pnpm config set store-dir "$HOME/.cache/pnpm-store" && pnpm install --frozen-lockfile --prefer-offline
+        # The store by environment (this step and the next ones), never `pnpm config set`: runners in
+        # parallel on the same machine would all write the same global rc file.
+        run: echo "npm_config_store_dir=$HOME/.cache/pnpm-store" >>"$GITHUB_ENV" && corepack enable && npm_config_store_dir="$HOME/.cache/pnpm-store" pnpm install --frozen-lockfile --prefer-offline
       - name: npm
         if: steps.verde.outputs.origen == '' && hashFiles('package-lock.json') != ''
         run: npm ci --prefer-offline --no-audit --no-fund
@@ -114,7 +116,8 @@ jobs:
           node-version: 22
       - name: pnpm
         if: needs.check.outputs.origen == '' && hashFiles('pnpm-lock.yaml') != ''
-        run: corepack enable && pnpm config set store-dir "$HOME/.cache/pnpm-store" && pnpm install --frozen-lockfile --prefer-offline
+        # The store by environment, never `pnpm config set` (see the check job).
+        run: echo "npm_config_store_dir=$HOME/.cache/pnpm-store" >>"$GITHUB_ENV" && corepack enable && npm_config_store_dir="$HOME/.cache/pnpm-store" pnpm install --frozen-lockfile --prefer-offline
       - name: npm
         if: needs.check.outputs.origen == '' && hashFiles('package-lock.json') != ''
         run: npm ci --prefer-offline --no-audit --no-fund
