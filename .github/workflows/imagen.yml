@@ -1,6 +1,7 @@
 # Reusable workflow: builds the app's image on our runner and pushes it to the home registry
 # (map §8.1 «construye en el CI y ejecuta en el servidor», D15 everything at home).
-# Each app calls it on push to main. Ops deploys the image by its digest.
+# Each app calls it on push to develop and main and on every pull request. Ops deploys the image by
+# its digest. Every build keeps its own tag <commit>-<rama> (bin/subir-imagen).
 name: imagen
 
 on:
@@ -27,6 +28,11 @@ jobs:
       imagen: ${{ steps.subir.outputs.imagen }}
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: unho-hq/ci
+          ref: v1
+          path: .unho-ci
       - name: Construir y subir
         id: subir
         env:
@@ -34,15 +40,11 @@ jobs:
           COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
           RAMA: ${{ github.head_ref || github.ref_name }}
         working-directory: ${{ inputs.directorio }}
+        # On a pull request the image is the branch's own commit (not GitHub's merge commit), so Ops
+        # can offer it as a preview. Tags <commit>-<rama> (never overwritten) and <commit> (the old
+        # one, kept for Ops; a main build never loses develop's image of the same commit): see
+        # bin/subir-imagen. The CI checkout is not part of the image: keep the script, drop the folder.
         run: |
-          app="$(sed -n 's/^app:[[:space:]]*\([a-z][a-z0-9-]*\).*/\1/p' unho.yaml | head -1)"
-          [ -n "$app" ] || { echo "unho.yaml no dice app:"; exit 2; }
-          # On a pull request the image is the branch's own commit (not GitHub's merge commit), so Ops
-          # can offer it as a preview; «unho.rama» says which branch («main» for what can be put).
-          etiqueta="$REGISTRO/$app:$COMMIT"
-          # --network host: npm reaches the home registry on Tailscale while building.
-          docker build --network host --label "unho.app=$app" --label "unho.commit=$COMMIT" --label "unho.rama=$RAMA" -t "$etiqueta" .
-          docker push -q "$etiqueta"
-          imagen="$(docker image inspect --format '{{index .RepoDigests 0}}' "$etiqueta")"
-          echo "imagen=$imagen" >> "$GITHUB_OUTPUT"
-          echo "### Imagen: \`$imagen\`" >> "$GITHUB_STEP_SUMMARY"
+          cp "$GITHUB_WORKSPACE/.unho-ci/bin/subir-imagen" "$RUNNER_TEMP/subir-imagen"
+          rm -rf "$GITHUB_WORKSPACE/.unho-ci"
+          bash "$RUNNER_TEMP/subir-imagen"

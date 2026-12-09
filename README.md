@@ -102,9 +102,20 @@ Lo que necesita cada app (ya está en `plantilla/`):
 
 ## La imagen de cada app
 
-`plantilla/imagen.yml` va en cada app como `.github/workflows/imagen.yml`. En cada push a `develop` (desarrollo) y a `main` (producción) construye la imagen en `pop-os` (`Dockerfile` de la app) y la sube al registro de casa (`127.0.0.1:5000`, en `pop-os`), con el commit como etiqueta. El resumen del workflow dice la imagen por digest, que es lo que Ops despliega.
+`plantilla/imagen.yml` va en cada app como `.github/workflows/imagen.yml`. En cada push a `develop` (desarrollo) y a `main` (producción) construye la imagen en `pop-os` (`Dockerfile` de la app) y la sube al registro de casa (`127.0.0.1:5000`, en `pop-os`). El resumen del workflow dice la imagen por digest, que es lo que Ops despliega.
 
-En cada pull request también se construye la imagen del commit de la rama (etiqueta `unho.rama`), para las vistas previas de Ops. En Ops, desarrollo pone las de `develop` (o `main`) y producción solo las de `main`.
+En cada pull request también se construye la imagen del commit de la rama, para las vistas previas de Ops. En Ops, desarrollo pone las de `develop` (o `main`) y producción solo las de `main`.
+
+**Una imagen por rama y commit (`bin/subir-imagen`, desde v1.9.0).** Cada imagen lleva las etiquetas de Docker `unho.app`, `unho.commit` y `unho.rama` (la rama tal cual) y se sube con dos nombres:
+
+| Etiqueta | Qué es | Quién la cambia |
+|---|---|---|
+| `<app>:<commit>-<rama>` (p. ej. `prueba:3f2a…-develop`, `prueba:3f2a…-feat-algo`) | La imagen de ese commit construida desde esa rama. Los caracteres que no caben en una etiqueta (`/`, espacios…) pasan a `-` y la rama se corta a 87 caracteres; la rama exacta está en `unho.rama` | **Nadie**: se escribe una vez. Si ya está en el registro, el trabajo no construye nada y da esa imagen (volver a lanzarlo no cambia nada) |
+| `<app>:<commit>` | La de siempre, la que lee Ops hoy | `main` siempre (Ops busca ahí la de `main` del commit que lleva a producción); `develop` salvo que ya exista `<commit>-main`; un PR solo si el commit aún no tenía imagen |
+
+**Por qué.** Al llevar develop a producción, Ops pone `main` en el mismo commit de `develop`, y la imagen de `main` de ese commit pisaba la etiqueta `<commit>` que había dejado `develop`: la imagen de `develop` desaparecía de la lista de Ops («no está en el registro» al ponerla en desarrollo) y el vigía llevó desarrollo hacia atrás (07-12-2026). Ahora la de `develop` sigue en `<commit>-develop`; para que Ops la vea, Ops tiene que leer también las etiquetas `<commit>-<rama>` (hasta entonces Ops funciona igual que antes).
+
+`actualizar-unho` construye la imagen del commit que sube con el mismo script. Ninguno de los dos borra nada del registro.
 
 Si la app no está en la raíz del repo (Ops vive en `consola/`), se le pasa la carpeta:
 
@@ -120,8 +131,9 @@ jobs:
 
 Es **público**: así cualquier repo privado lo baja y llama a su workflow sin claves. No tiene secretos, solo los checks. Su propio CI corre en las máquinas de GitHub, nunca en `pop-os`.
 
-- `bash tests/probar.sh`: 85 pruebas con repos de usar y tirar (las de Postgres, con un `docker` falso que apunta cada llamada).
+- `bash tests/probar.sh`: 151 pruebas con repos de usar y tirar (las de Postgres y las de la imagen, con un `docker`, un `curl` y un registro falsos que apuntan cada llamada).
 - El CI de este repo, además, arranca y borra un Postgres de verdad con Docker (en la máquina de GitHub) y comprueba que no queda ni contenedor ni volumen.
+- Y construye y sube imágenes de `develop` y de `main` del mismo commit a un registro de verdad (`registry:2`, en la máquina de GitHub) con `bin/subir-imagen`, y comprueba que `main` no esconde la de `develop`.
 - Publicar: PR → merge → mover la tag `v1` (y crear `v1.x.y`).
 
 **Pendiente (paso 6, con los paquetes):** la configuración compartida de Renovate.

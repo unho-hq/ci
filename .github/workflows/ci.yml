@@ -32,3 +32,43 @@ jobs:
           if docker ps -a --format '{{.Names}}' | grep -q '^unho-ci-pg-'; then echo "::error::queda un contenedor"; docker ps -a; exit 1; fi
           if [ "$(docker volume ls -q | wc -l)" != "$volumenes_antes" ]; then echo "::error::ha dejado un volumen"; docker volume ls; exit 1; fi
           echo "Sin contenedor ni volumen al acabar."
+      - name: Imagen con Docker y un registro de verdad (lo que hace el trabajo «imagen»)
+        # A real registry:2 on this machine: main's build of a commit must not hide develop's one,
+        # a re-run must not rebuild, and the digest given out must be the one the registry serves.
+        run: |
+          set -euo pipefail
+          docker run -d --rm --name registro-prueba -p 127.0.0.1:5000:5000 registry:2 >/dev/null
+          trap 'docker rm -f registro-prueba >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do curl -sf http://127.0.0.1:5000/v2/ >/dev/null && break; sleep 1; done
+          app="$(mktemp -d)" && cd "$app" && git init -q -b main
+          printf 'app: prueba\n' >unho.yaml
+          printf 'FROM scratch\nCOPY unho.yaml /unho.yaml\n' >Dockerfile
+          git add -A && git commit -q -m "feat: app"
+          export COMMIT="$(git rev-parse HEAD)"
+          subir() { RAMA="$1" GITHUB_OUTPUT="$1-$2.out" GITHUB_STEP_SUMMARY="$1-$2.md" bash "$GITHUB_WORKSPACE/bin/subir-imagen"; }
+          subir develop 1
+          subir main 1
+          subir develop 2
+          r=http://127.0.0.1:5000/v2/prueba
+          acepta="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+          digest() { curl -sfI -H "Accept: $acepta" "$r/manifests/$1" | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: //p'; }
+          rama() { # the unho.rama label of a tag (single manifest, or the first real platform of an index)
+            local m; m="$(curl -sf -H "Accept: $acepta" "$r/manifests/$1")"
+            if [ "$(jq -r '.manifests // empty | length' <<<"$m")" != "" ]; then
+              m="$(curl -sf -H "Accept: $acepta" "$r/manifests/$(jq -r '[.manifests[] | select(.platform.os != "unknown")][0].digest' <<<"$m")")"
+            fi
+            curl -sfL "$r/blobs/$(jq -r .config.digest <<<"$m")" | jq -r '.config.Labels["unho.rama"]'
+          }
+          salida() { sed -n 's/^imagen=127\.0\.0\.1:5000\/prueba@//p' "$1"; }
+          curl -s "$r/tags/list"; echo
+          dev="$(digest "$COMMIT-develop")" main="$(digest "$COMMIT-main")"
+          fallo() { echo "::error::$1"; exit 1; }
+          [ -n "$dev" ] && [ -n "$main" ] && [ "$dev" != "$main" ] || fallo "faltan las etiquetas por rama o son la misma imagen"
+          [ "$(salida develop-1.out)" = "$dev" ] || fallo "la salida de develop no es el digest que sirve el registro"
+          [ "$(salida main-1.out)" = "$main" ] || fallo "la salida de main no es el digest que sirve el registro"
+          [ "$(salida develop-2.out)" = "$dev" ] || fallo "volver a lanzar develop ha cambiado su imagen"
+          grep -q "Ya estaba en el registro" develop-2.md || fallo "volver a lanzar develop ha vuelto a construir"
+          [ "$(digest "$COMMIT")" = "$main" ] || fallo "<commit> no es la imagen de main"
+          [ "$(rama "$COMMIT-develop")" = develop ] && [ "$(rama "$COMMIT-main")" = main ] && [ "$(rama "$COMMIT")" = main ] || fallo "las etiquetas unho.rama no cuadran"
+          [ "$(docker image inspect --format '{{index .RepoDigests 0}}' "127.0.0.1:5000/prueba:$COMMIT-develop")" = "127.0.0.1:5000/prueba@$dev" ] || fallo "docker y el registro no dan el mismo digest"
+          echo "main no esconde la imagen de develop del mismo commit: $dev (develop) y $main (main)."

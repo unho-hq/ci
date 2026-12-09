@@ -121,15 +121,11 @@ jobs:
         run: |
           # Only apps have an image (the libraries do not).
           if [ ! -f unho.yaml ] || [ ! -f Dockerfile ]; then echo "Sin unho.yaml o Dockerfile: no es una app, no hay imagen."; exit 0; fi
-          # The same build as imagen.yml, for this commit. The CI checkout is not part of the image.
+          # The same build and tags as imagen.yml (bin/subir-imagen), for this commit. The CI checkout
+          # is not part of the image: keep the script, drop the folder.
+          cp "$GITHUB_WORKSPACE/.unho-ci/bin/subir-imagen" "$RUNNER_TEMP/subir-imagen"
           rm -rf "$GITHUB_WORKSPACE/.unho-ci"
-          app="$(sed -n 's/^app:[[:space:]]*\([a-z][a-z0-9-]*\).*/\1/p' unho.yaml | head -1)"
-          [ -n "$app" ] || { echo "unho.yaml no dice app:"; exit 2; }
-          etiqueta="$REGISTRO/$app:$COMMIT"
-          docker build --network host --label "unho.app=$app" --label "unho.commit=$COMMIT" --label "unho.rama=$RAMA" -t "$etiqueta" .
-          docker push -q "$etiqueta"
-          imagen="$(docker image inspect --format '{{index .RepoDigests 0}}' "$etiqueta")"
-          echo "### Imagen: \`$imagen\`" >> "$GITHUB_STEP_SUMMARY"
+          bash "$RUNNER_TEMP/subir-imagen"
       - name: Dejar la rama si el CI falla
         # Only when the full CI itself failed: a failed install or push is not «the CI fails».
         if: failure() && steps.check.outcome == 'failure'
