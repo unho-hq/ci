@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Shared checks for every Unho repo.
-# Usage: check [--rapido | --base]   (run from the repo root, next to check.conf)
-#   (none)     integrated checks + rapido.* + completo.*
-#   --rapido   integrated checks + rapido.*
+# Usage: check [--rapido | --sin-rapido | --base]   (run from the repo root, next to check.conf)
+#   (none)        integrated checks + rapido.* + completo.*
+#   --rapido      integrated checks + rapido.*
+#   --sin-rapido  integrated checks + completo.*: after a squash merge whose code (the very same git
+#                 tree) already passed rapido.* in its pull request (bin/verde-del-pr.mjs). The
+#                 integrated checks still run: they also look at the commit (autoria), not only at
+#                 the code.
 #   --base     only base.*: the commands that need a Postgres. They get it in PRUEBAS_PG_URL:
 #              with UNHO_CI_POSTGRES=docker a throwaway one (bin/postgres-ci, removed at the end);
 #              otherwise the PRUEBAS_PG_URL or ~/.unho/pg-dev.url that is already there.
@@ -13,6 +17,7 @@ AQUI="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODO=completo
 case "${1:-}" in
   --rapido) MODO=rapido ;;
+  --sin-rapido) MODO=sin-rapido ;;
   --base) MODO=base ;;
 esac
 CONF="${UNHO_CI_CONF:-check.conf}"
@@ -45,6 +50,7 @@ while IFS= read -r linea; do
   nombre="$(echo "${resto%%=*}" | tr -d '[:space:]')"
   cmd="$(echo "${resto#*=}" | sed 's/^[[:space:]]*//')"
   if [ "$tipo" = "completo" ] && [ "$MODO" = "rapido" ]; then continue; fi
+  if [ "$tipo" = "rapido" ] && [ "$MODO" = "sin-rapido" ]; then continue; fi
   if [ "$tipo" = "base" ] && [ "$MODO" != "base" ]; then continue; fi
   if [ "$tipo" != "base" ] && [ "$MODO" = "base" ]; then continue; fi
   nombres+=("$nombre")

@@ -149,6 +149,15 @@ repo modos
 printf 'version = v1\nintegrados = sin-bom\nrapido.uno = true\ncompleto.dos = exit 1\n' >check.conf
 espera 0 "--rapido no corre los checks completos" bash "$RAIZ/bin/check" --rapido
 espera 1 "el completo sí los corre y falla" bash "$RAIZ/bin/check"
+# --sin-rapido: after a merge whose very code already passed rapido.* in its PR.
+printf 'version = v1\nintegrados = sin-bom\nrapido.uno = touch rapido-corrio\ncompleto.dos = touch completo-corrio\nbase.tres = touch base-corrio\n' >check.conf
+espera 0 "--sin-rapido corre los integrados y los completos" bash "$RAIZ/bin/check" --sin-rapido
+comprueba "pero no los rápidos ni los de base" bash -c '[ -e completo-corrio ] && [ ! -e rapido-corrio ] && [ ! -e base-corrio ] && grep -q "Checks (sin-rapido): sin-bom dos$" "$0"' "$TMP/salida.log"
+rm -f completo-corrio
+printf 'version = v1\nintegrados = sin-bom\nrapido.uno = exit 1\ncompleto.dos = exit 1\n' >check.conf
+espera 1 "--sin-rapido: un completo en rojo sigue en rojo" bash "$RAIZ/bin/check" --sin-rapido
+printf 'version = v1\nintegrados = sin-bom\nrapido.uno = exit 1\n' >check.conf
+espera 0 "--sin-rapido sin completos: solo los integrados" bash "$RAIZ/bin/check" --sin-rapido
 printf 'version = v1\nrapido.lento = sleep 2\nrapido.otro = sleep 2\n' >check.conf
 inicio=$(date +%s)
 espera 0 "dos checks de 2 s" bash "$RAIZ/bin/check" --rapido
@@ -441,12 +450,13 @@ cat >"$FALSO/docker-imagen" <<'FIN'
 # Fake docker for the image tests: local images are files in $FALSO/locales holding their id.
 echo "$*" >>"$FALSO/imagen-llamadas.log"
 cod() { printf '%s' "$1" | tr '/:@' '___'; }
-id_de() { # a reference (<repo>@sha256:<id> or a local tag) → its id
+id_de() { # a reference (<repo>@sha256:<id>, an id or a local tag) → its id
   case "$1" in
     *@sha256:*) printf '%s' "${1##*@sha256:}" ;;
-    *) cat "$FALSO/locales/$(cod "$1")" 2>/dev/null ;;
+    *) if [[ "$1" =~ ^[0-9a-f]{64}$ ]]; then printf '%s' "$1"; else cat "$FALSO/locales/$(cod "$1")" 2>/dev/null; fi ;;
   esac
 }
+etiqueta_local() { grep "^$2=" "$FALSO/etiquetas/$1" 2>/dev/null | tail -1 | cut -d= -f2-; } # $1 id, $2 key
 case "$1" in
   build)
     [ -n "${FALSO_BUILD_FALLA:-}" ] && exit 1
@@ -468,7 +478,8 @@ case "$1" in
       [ -n "$base" ] && [ -f "$FALSO/etiquetas/$base" ] || exit 1
       cp "$FALSO/etiquetas/$base" "$FALSO/etiquetas/$id"
       cp "$FALSO/capas/$base" "$FALSO/capas/$id"
-      printf '%s\n' "$df" | sed -n 's/^LABEL //p' >>"$FALSO/etiquetas/$id"
+      # LABEL k=v k2="v 2" …: one k=v per line, quotes and escapes resolved as a Dockerfile does.
+      printf '%s\n' "$df" | sed -n 's/^LABEL //p' | while IFS= read -r l; do eval "pares=($l)" && printf '%s\n' "${pares[@]}"; done >>"$FALSO/etiquetas/$id"
     else
       : >"$FALSO/etiquetas/$id"
       echo "$id" >"$FALSO/capas/$id"
@@ -485,11 +496,28 @@ case "$1" in
   pull)
     [ -n "${FALSO_PULL_FALLA:-}" ] && exit 1
     [ -f "$FALSO/etiquetas/$(id_de "${!#}")" ] ;;
-  image) # image inspect --format '{{index .Config.Labels "<key>"}}' <ref>
-    clave="$(printf '%s' "$4" | sed -n 's/.*Labels "\([^"]*\)".*/\1/p')"
-    id="$(id_de "$5")"
-    [ -n "$id" ] && [ -f "$FALSO/etiquetas/$id" ] || exit 1
-    grep "^$clave=" "$FALSO/etiquetas/$id" | tail -1 | cut -d= -f2- ;;
+  image)
+    case "$2" in
+      ls) # image ls --filter label=k=v … --format '{{.ID}}': local images with all those labels, newest first
+        filtros=() previo=""
+        for a in "$@"; do [ "$previo" = "--filter" ] && filtros+=("${a#label=}"); previo="$a"; done
+        for id in $(cat "$FALSO/locales/"* 2>/dev/null | sort -u -r); do
+          ok=si
+          for f in "${filtros[@]}"; do [ "$(etiqueta_local "$id" "${f%%=*}")" = "${f#*=}" ] || ok=no; done
+          [ "$ok" = si ] && echo "$id"
+        done ;;
+      inspect)
+        id="$(id_de "$5")"
+        [ -n "$id" ] && [ -f "$FALSO/etiquetas/$id" ] || exit 1
+        case "$4" in
+          *RepoDigests*) # where it was pushed: <registro>/<app>@sha256:<id>
+            grep -lx "sha256:$id" "$FALSO/registro/"*/* 2>/dev/null | while read -r f; do
+              a="${f%/*}" && echo "127.0.0.1:5000/${a##*/}@sha256:$id"
+            done | sort -u ;;
+          *) # --format '{{index .Config.Labels "<key>"}}'
+            etiqueta_local "$id" "$(printf '%s' "$4" | sed -n 's/.*Labels "\([^"]*\)".*/\1/p')" ;;
+        esac ;;
+    esac ;;
 esac
 FIN
 cat >"$FALSO/curl-registro" <<'FIN'
@@ -501,7 +529,10 @@ for a in "$@"; do [ "$previo" = "-D" ] && cabeceras="$a"; previo="$a"; done
 [ -n "${FALSO_REGISTRO_CAIDO:-}" ] && { printf 000; exit 7; }
 ruta="${!#}" && ruta="${ruta#*/v2/}"
 fichero="$FALSO/registro/${ruta%%/manifests/*}/${ruta##*/manifests/}"
-if [ -f "$fichero" ]; then
+case "${ruta##*/manifests/}" in # by digest: any tag holding it
+  sha256:*) fichero="$(grep -lx "${ruta##*/manifests/}" "$FALSO/registro/${ruta%%/manifests/*}/"* 2>/dev/null | head -1)" ;;
+esac
+if [ -n "$fichero" ] && [ -f "$fichero" ]; then
   printf 'HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.distribution.manifest.v2+json\r\nDocker-Content-Digest: %s\r\n\r\n' "$(cat "$fichero")" >"$cabeceras"
   printf 200
 else
@@ -515,8 +546,16 @@ repo imagen
 echo "app: prueba" >unho.yaml && echo "FROM scratch" >Dockerfile
 git add -A && git commit -q -m "feat: app"
 C="$(git rev-parse HEAD)"
+T="$(git rev-parse 'HEAD^{tree}')"
 SALIDA_IMG="$TMP/salida-imagen"
-export C SALIDA_IMG
+export C T SALIDA_IMG
+otro_commit() { # a new commit with new code (a new git tree); $1 = message
+  echo "$1" >>cambios.txt && git add -A && git commit -q -m "$1"
+  C="$(git rev-parse HEAD)" T="$(git rev-parse 'HEAD^{tree}')"
+}
+mismo_codigo() { # a new commit with the same code (what a squash merge gives); $1 = message
+  git commit -q --allow-empty -m "$1" && C="$(git rev-parse HEAD)"
+}
 subir_imagen() { # $1 = branch; extra env as VAR=value arguments
   local r=$1
   shift
@@ -531,7 +570,7 @@ en_registro() { cat "$FALSO/registro/prueba/$1" 2>/dev/null; } # $1 = tag → it
 espera 0 "imagen: develop construye y sube <commit>-develop y <commit>" subir_imagen develop
 DEV="$(en_registro "$C-develop")"
 comprueba "las dos etiquetas son la misma imagen" bash -c '[ -n "$0" ] && [ "$0" = "$1" ]' "$DEV" "$(en_registro "$C")"
-comprueba "con las etiquetas unho.app, unho.commit y unho.rama" grep -q "^build --network host --label unho.app=prueba --label unho.commit=$C --label unho.rama=develop -t 127.0.0.1:5000/prueba:$C-develop .$" "$FALSO/imagen-llamadas.log"
+comprueba "con las etiquetas unho.app, unho.commit y unho.rama" grep -q "^build --network host --label unho.app=prueba --label unho.commit=$C --label unho.rama=develop --label unho.arbol=$T -t 127.0.0.1:5000/prueba:$C-develop .$" "$FALSO/imagen-llamadas.log"
 comprueba "sube primero <commit> y al final la de la rama" bash -c 'grep "^push" "$0" | tr "\n" " " | grep -qx "push -q 127.0.0.1:5000/prueba:$C push -q 127.0.0.1:5000/prueba:$C-develop "' "$FALSO/imagen-llamadas.log"
 comprueba "la salida imagen= es la de la rama, por digest" bash -c 'grep -qx "imagen=127.0.0.1:5000/prueba@$1" "$0" && grep -qx "etiqueta=127.0.0.1:5000/prueba:$C-develop" "$0"' "$SALIDA_IMG" "$DEV"
 comprueba "el resumen dice la imagen y sus etiquetas" bash -c 'grep -q "### Imagen: \`127.0.0.1:5000/prueba@$1\`" "$0" && grep -q "prueba:$C-develop\` y \`prueba:$C\`" "$0"' "$RESUMEN" "$DEV"
@@ -559,10 +598,10 @@ espera 0 "imagen: volver a lanzar la de main tampoco" subir_imagen main
 comprueba "ni la construye ni la sube" bash -c '! grep -Eq "^(build|tag|push)" "$0" && [ "$(cat "$1/$C-main")" = "$2" ]' "$FALSO/imagen-llamadas.log" "$FALSO/registro/prueba" "$MAIN"
 
 # A pull request first, then the same commit lands on develop (fast-forward).
-git commit -q --allow-empty -m "feat: otra" && C="$(git rev-parse HEAD)"
+otro_commit "feat: otra"
 espera 0 "imagen: un PR sube <commit>-<rama> con «/» cambiada por «-»" subir_imagen feat/algo
 PR="$(en_registro "$C-feat-algo")"
-comprueba "con la rama tal cual en unho.rama, y <commit> porque el commit no tenía imagen" bash -c '[ -n "$0" ] && grep -q "label unho.rama=feat/algo -t 127.0.0.1:5000/prueba:$C-feat-algo " "$1" && [ "$(cat "$2/$C")" = "$0" ]' "$PR" "$FALSO/imagen-llamadas.log" "$FALSO/registro/prueba"
+comprueba "con la rama tal cual en unho.rama, y <commit> porque el commit no tenía imagen" bash -c '[ -n "$0" ] && grep -q "label unho.rama=feat/algo --label unho.arbol=$T -t 127.0.0.1:5000/prueba:$C-feat-algo " "$1" && [ "$(cat "$2/$C")" = "$0" ]' "$PR" "$FALSO/imagen-llamadas.log" "$FALSO/registro/prueba"
 espera 0 "imagen: develop del mismo commit que un PR" subir_imagen develop
 comprueba "develop se lleva <commit> (Ops pone develop en desarrollo) y el PR sigue" bash -c '[ "$(cat "$0/$C")" = "$(cat "$0/$C-develop")" ] && [ "$(cat "$0/$C-feat-algo")" = "$1" ]' "$FALSO/registro/prueba" "$PR"
 DEV="$(en_registro "$C-develop")"
@@ -572,10 +611,10 @@ espera 0 "imagen: otro PR sobre un commit que ya tiene imagen" subir_imagen arre
 comprueba "sube solo su etiqueta y deja <commit> como estaba" bash -c 'grep "^push" "$0" | grep -qx "push -q 127.0.0.1:5000/prueba:$C-arreglo" && [ "$(cat "$1/$C")" = "$2" ]' "$FALSO/imagen-llamadas.log" "$FALSO/registro/prueba" "$DEV"
 
 # main before develop (a commit that reaches develop from main): develop never takes <commit> from main.
-git commit -q --allow-empty -m "fix: en main" && C="$(git rev-parse HEAD)"
+otro_commit "fix: en main"
 espera 0 "imagen: main primero (sin imagen de develop de ese commit)" subir_imagen main
 MAIN="$(en_registro "$C-main")"
-comprueba "la construye entera desde el Dockerfile, con sus etiquetas, y dice por qué" bash -c 'grep -qx "build --network host --label unho.app=prueba --label unho.commit=$C --label unho.rama=main -t 127.0.0.1:5000/prueba:$C-main ." "$0" && ! grep -q "^pull" "$0" && grep -q "Construida entera: no había imagen de \`develop\` de este commit." "$1"' "$FALSO/imagen-llamadas.log" "$RESUMEN"
+comprueba "la construye entera desde el Dockerfile, con sus etiquetas, y dice por qué" bash -c 'grep -qx "build --network host --label unho.app=prueba --label unho.commit=$C --label unho.rama=main --label unho.arbol=$T -t 127.0.0.1:5000/prueba:$C-main ." "$0" && ! grep -q "^pull" "$0" && grep -q "Construida entera: no había imagen de \`develop\` de este commit." "$1"' "$FALSO/imagen-llamadas.log" "$RESUMEN"
 comprueba "con unho.rama=main y su commit" bash -c '[ "$0" = main ] && [ "$1" = "$C" ]' "$(etiqueta_de "$MAIN" unho.rama)" "$(etiqueta_de "$MAIN" unho.commit)"
 espera 0 "imagen: y luego develop del mismo commit" subir_imagen develop
 comprueba "develop tiene su etiqueta y <commit> sigue siendo la de main" bash -c '[ -n "$(cat "$0/$C-develop")" ] && [ "$(cat "$0/$C-develop")" != "$1" ] && [ "$(cat "$0/$C")" = "$1" ] && grep -q "es la imagen de main de ese commit" "$2"' "$FALSO/registro/prueba" "$MAIN" "$RESUMEN"
@@ -584,19 +623,20 @@ comprueba "develop tiene su etiqueta y <commit> sigue siendo la de main" bash -c
 entera_en_main() { # $1 = description; rest = extra env for main's run. A new commit with its develop image first.
   local desc=$1
   shift
-  git commit -q --allow-empty -m "fix: $desc" && C="$(git rev-parse HEAD)"
+  otro_commit "fix: $desc"
   subir_imagen develop >/dev/null 2>&1 || { echo "not ok - no se ha podido preparar la de develop"; fallos=$((fallos + 1)); }
   DEV="$(en_registro "$C-develop")"
   [ -n "${ANTES_DE_MAIN:-}" ] && eval "$ANTES_DE_MAIN"
   espera 0 "imagen: $desc, main la construye entera" subir_imagen main "$@"
   MAIN="$(en_registro "$C-main")"
-  comprueba "  ($desc) desde el Dockerfile, con unho.rama=main y su commit, otras capas, y <commit> es la de main" bash -c 'grep -qx "build --network host --label unho.app=prueba --label unho.commit=$C --label unho.rama=main -t 127.0.0.1:5000/prueba:$C-main ." "$0" && [ "$(cat "$3/capas/${1#sha256:}")" != "$(cat "$3/capas/${2#sha256:}")" ] && [ "$(cat "$3/registro/prueba/$C")" = "$1" ] && grep -q "unho.rama=main" "$3/etiquetas/${1#sha256:}" && grep -qx "imagen=127.0.0.1:5000/prueba@$1" "$4"' "$FALSO/imagen-llamadas.log" "$MAIN" "$DEV" "$FALSO" "$SALIDA_IMG"
+  comprueba "  ($desc) desde el Dockerfile, con unho.rama=main y su commit, otras capas, y <commit> es la de main" bash -c 'grep -qx "build --network host --label unho.app=prueba --label unho.commit=$C --label unho.rama=main --label unho.arbol=$T -t 127.0.0.1:5000/prueba:$C-main ." "$0" && [ "$(cat "$3/capas/${1#sha256:}")" != "$(cat "$3/capas/${2#sha256:}")" ] && [ "$(cat "$3/registro/prueba/$C")" = "$1" ] && grep -q "unho.rama=main" "$3/etiquetas/${1#sha256:}" && grep -qx "imagen=127.0.0.1:5000/prueba@$1" "$4"' "$FALSO/imagen-llamadas.log" "$MAIN" "$DEV" "$FALSO" "$SALIDA_IMG"
 }
 entera_en_main "reutilizar apagado" UNHO_CI_REUTILIZAR=no
 comprueba "  ni mira la de develop, y lo dice" bash -c '! grep -q "^pull" "$0" && grep -q "se ha pedido construirla siempre" "$1"' "$FALSO/imagen-llamadas.log" "$RESUMEN"
 entera_en_main "la de develop no se puede bajar" FALSO_PULL_FALLA=1
 comprueba "  y lo dice" grep -q "no se ha podido bajar la de \`develop\`" "$RESUMEN"
-ANTES_DE_MAIN='sed -i "s/^unho.commit=.*/unho.commit=0000000000000000000000000000000000000000/" "$FALSO/etiquetas/${DEV#sha256:}"' \
+# (and another tree: with this one it would be reused as an image of the same code, below)
+ANTES_DE_MAIN='sed -i "s/^unho.commit=.*/unho.commit=0000000000000000000000000000000000000000/; s/^unho.arbol=.*/unho.arbol=0000000000000000000000000000000000000000/" "$FALSO/etiquetas/${DEV#sha256:}"' \
   entera_en_main "la de develop dice otro commit"
 comprueba "  no hace nada encima de ella, y lo dice" bash -c '! grep -q "^build -t" "$0" && grep -q "no dice ser de \`prueba\` y de este commit" "$1"' "$FALSO/imagen-llamadas.log" "$RESUMEN"
 entera_en_main "no se puede hacer encima de la de develop" FALSO_ENCIMA_FALLA=1
@@ -610,11 +650,63 @@ comprueba "su etiqueta solo lleva caracteres válidos" bash -c 'grep -q "^etique
 espera 0 "imagen: una rama de 200 caracteres" subir_imagen "feat/$(printf 'a%.0s' $(seq 1 195))"
 comprueba "su etiqueta no pasa de 128 caracteres" bash -c 't="$(sed -n "s/^etiqueta=[^:]*:[^:]*://p" "$0")"; [ "${#t}" = 128 ] && [[ "$t" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]' "$SALIDA_IMG"
 
+# The same code is never built twice: after a squash merge, develop's new commit has the very tree its
+# pull request's image was built from, so develop's image is that one plus its own commit and branch.
+otro_commit "feat: la rama"
+espera 0 "imagen: un PR se construye entera, con la etiqueta unho.arbol de lo que construye" subir_imagen feat/rama
+PR="$(en_registro "$C-feat-rama")"
+comprueba "unho.arbol es el árbol de git del commit construido" test "$(etiqueta_de "$PR" unho.arbol)" = "$T"
+C_PR="$C"
+mismo_codigo "feat: la rama (#7)"
+: >"$FALSO/dockerfiles.log"
+espera 0 "imagen: develop tras fusionar el PR (otro commit, el mismo código) reutiliza la del PR" subir_imagen develop
+DEV="$(en_registro "$C-develop")"
+comprueba "no construye desde el Dockerfile: busca por unho.app y unho.arbol y hace FROM la del PR por digest" bash -c '! grep -q "^build --network host" "$0" && grep -qx "image ls --filter label=unho.app=prueba --filter label=unho.arbol=$T --format {{.ID}}" "$0" && grep -qx "pull -q 127.0.0.1:5000/prueba@$1" "$0" && grep -qx "build -t 127.0.0.1:5000/prueba:$C-develop -" "$0" && [ "$(cat "$2")" = "$(printf "FROM 127.0.0.1:5000/prueba@%s\nLABEL unho.commit=\"%s\" unho.rama=\"develop\"\n--" "$1" "$C")" ]' "$FALSO/imagen-llamadas.log" "$PR" "$FALSO/dockerfiles.log"
+comprueba "una imagen propia con las mismas capas que la del PR" bash -c '[ -n "$0" ] && [ "$0" != "$1" ] && [ "$(cat "$2/capas/${0#sha256:}")" = "$(cat "$2/capas/${1#sha256:}")" ]' "$DEV" "$PR" "$FALSO"
+comprueba "con unho.commit de develop, unho.rama=develop y el mismo unho.app y unho.arbol" bash -c '[ "$0" = "$C" ] && [ "$1" = develop ] && [ "$2" = prueba ] && [ "$3" = "$T" ]' "$(etiqueta_de "$DEV" unho.commit)" "$(etiqueta_de "$DEV" unho.rama)" "$(etiqueta_de "$DEV" unho.app)" "$(etiqueta_de "$DEV" unho.arbol)"
+comprueba "la del PR no cambia" bash -c '[ "$(cat "$0/$1-feat-rama")" = "$2" ] && [ "$(grep "^unho.commit=" "$3/etiquetas/${2#sha256:}" | tail -1)" = "unho.commit=$1" ]' "$FALSO/registro/prueba" "$C_PR" "$PR" "$FALSO"
+comprueba "sube <commit> y <commit>-develop, y la salida es la de develop" bash -c '[ "$(cat "$0/$C")" = "$1" ] && grep -qx "imagen=127.0.0.1:5000/prueba@$1" "$2"' "$FALSO/registro/prueba" "$DEV" "$SALIDA_IMG"
+comprueba "el resumen dice que reutiliza una imagen del mismo código, y de qué rama" bash -c 'grep -q "Reutiliza una imagen del mismo código.*prueba@$1.*de \`feat/rama\`" "$0"' "$RESUMEN" "$PR"
+espera 0 "imagen: main de ese commit sigue reutilizando la de develop" subir_imagen main
+comprueba "por el commit, como antes" grep -q "Reutiliza la imagen de develop" "$RESUMEN"
+
+mismo_codigo "revert: otra vez lo mismo"
+espera 0 "imagen: una rama con comillas y \$ en el nombre reutiliza igual" subir_imagen 'feat/a"b$c'
+comprueba "su unho.rama es el nombre exacto" bash -c 'grep -q "Reutiliza una imagen del mismo código" "$0" && [ "$(grep "^unho.rama=" "$1/etiquetas/$(cat "$2/$C-feat-a-b-c" | sed "s/^sha256://")" | tail -1)" = "unho.rama=feat/a\"b\$c" ]' "$RESUMEN" "$FALSO" "$FALSO/registro/prueba"
+
+mismo_codigo "fix: apagado"
+espera 0 "imagen: con reutilizar apagado, el mismo código se construye entero" subir_imagen develop UNHO_CI_REUTILIZAR=no
+comprueba "desde el Dockerfile" grep -q "^build --network host .* --label unho.arbol=$T -t 127.0.0.1:5000/prueba:$C-develop .$" "$FALSO/imagen-llamadas.log"
+mismo_codigo "fix: no se baja"
+espera 0 "imagen: si la del mismo código no se puede bajar, se construye entera" subir_imagen develop FALSO_PULL_FALLA=1
+comprueba "desde el Dockerfile, y lo dice" bash -c 'grep -q "^build --network host" "$0" && grep -q "no se ha podido usar" "$1"' "$FALSO/imagen-llamadas.log" "$TMP/salida.log"
+mismo_codigo "fix: sale mal"
+espera 0 "imagen: si la hecha encima no lleva bien sus etiquetas, se construye entera" subir_imagen develop FALSO_ENCIMA_SIN_RAMA=1
+comprueba "desde el Dockerfile" grep -q "^build --network host" "$FALSO/imagen-llamadas.log"
+
+otro_commit "feat: solo en local"
+subir_imagen feat/local >/dev/null 2>&1
+rm -f "$FALSO/registro/prueba/$C-feat-local" "$FALSO/registro/prueba/$C"
+mismo_codigo "feat: solo en local (#8)"
+espera 0 "imagen: una del mismo código que ya no está en el registro no sirve" subir_imagen develop
+comprueba "pregunta al registro por su digest y la construye entera" bash -c 'grep -q "/v2/prueba/manifests/sha256:" "$0" && grep -q "^build --network host" "$1"' "$FALSO/registro-curl.log" "$FALSO/imagen-llamadas.log"
+
+otro_commit "feat: sin limpiar"
+echo "suelto" >suelto.txt
+espera 0 "imagen: con ficheros sueltos en la carpeta no hay unho.arbol" subir_imagen develop
+comprueba "se construye entera sin esa etiqueta, y dice por qué" bash -c 'grep -q "^build --network host --label unho.app=prueba --label unho.commit=$C --label unho.rama=develop -t " "$0" && ! grep -q "unho.arbol" "$0" && grep -q "no está limpia" "$1"' "$FALSO/imagen-llamadas.log" "$TMP/salida.log"
+rm -f suelto.txt
+echo "ignorado" >.gitignore && git add .gitignore && git commit -q -m "chore: ignorar" && C="$(git rev-parse HEAD)" T="$(git rev-parse 'HEAD^{tree}')"
+echo "x" >ignorado
+espera 0 "imagen: un fichero ignorado por git también cuenta como suelto" subir_imagen develop
+comprueba "sin unho.arbol" bash -c '! grep -q "unho.arbol" "$0"' "$FALSO/imagen-llamadas.log"
+rm -f ignorado
+
 # Two jobs of the same commit at once (two runners on the machine): one builds, the other waits for
 # the lock, looks again and gives the same image. Needs flock (Linux: the runner and this repo's CI;
 # Git Bash on Windows has none, so it is skipped there).
 if command -v flock >/dev/null 2>&1; then
-  git commit -q --allow-empty -m "fix: a la vez" && C="$(git rev-parse HEAD)"
+  otro_commit "fix: a la vez"
   : >"$FALSO/imagen-llamadas.log"
   a_la_vez() { # $1 = name of this job's files
     env UNHO_CI_DOCKER="$FALSO/docker-imagen" UNHO_CI_CURL="$FALSO/curl-registro" GITHUB_OUTPUT="$TMP/vez-$1.out" \
@@ -633,8 +725,8 @@ if command -v flock >/dev/null 2>&1; then
   comprueba "una sola construcción y una sola subida de <commit>-develop" bash -c '[ "$(grep -c "^build" "$0")" = 1 ] && [ "$(grep -c "^push -q 127.0.0.1:5000/prueba:$C-develop$" "$0")" = 1 ]' "$FALSO/imagen-llamadas.log"
   comprueba "los dos dan la misma imagen, la que está en el registro" bash -c 'd="$(cat "$3/$C-develop")"; grep -qx "imagen=127.0.0.1:5000/prueba@$d" "$0" && grep -qx "imagen=127.0.0.1:5000/prueba@$d" "$1" && [ "$(cat "$3/$C")" = "$d" ]' "$TMP/vez-1.out" "$TMP/vez-2.out" "$TMP/vez-1.md" "$FALSO/registro/prueba"
   comprueba "el segundo esperó y la encontró ya subida" bash -c 'cat "$0" "$1" | grep -q "se espera a que acabe" && cat "$2" "$3" | grep -q "Ya estaba en el registro"' "$TMP/vez-1.log" "$TMP/vez-2.log" "$TMP/vez-1.md" "$TMP/vez-2.md"
-  git commit -q --allow-empty -m "fix: cerrojo ocupado" && C="$(git rev-parse HEAD)"
-  ( flock 9 && sleep 4 ) 9<>"$CERROJOS/unho-ci-imagen-prueba-$C.lock" &
+  otro_commit "fix: cerrojo ocupado"
+  ( flock 9 && sleep 4 ) 9<>"$CERROJOS/unho-ci-imagen-prueba-$T.lock" &
   p1=$!
   sleep 1
   espera 1 "imagen: si otra subida del mismo commit no acaba a tiempo, falla sin construir" subir_imagen develop UNHO_CI_CERROJO_ESPERA=1
@@ -649,7 +741,7 @@ comprueba "y lo dice" grep -q "Sin flock en esta máquina" "$TMP/salida.log"
 comprueba "check.yml no escribe la configuración global de pnpm (runners en paralelo)" bash -c '! grep -q "run: .*pnpm config set" "$0" && [ "$(grep -c "npm_config_store_dir=\$HOME/.cache/pnpm-store" "$0")" = 2 ]' "$RAIZ/.github/workflows/check.yml"
 
 # Failures: nothing is pushed at random.
-git commit -q --allow-empty -m "fix: fallos" && C="$(git rev-parse HEAD)"
+otro_commit "fix: fallos"
 espera 1 "imagen: sin registro, falla sin construir" subir_imagen develop FALSO_REGISTRO_CAIDO=1
 comprueba "ni construye ni sube, y lo dice" bash -c '! grep -Eq "^(build|push)" "$0" && grep -q "no contesta" "$1"' "$FALSO/imagen-llamadas.log" "$RESUMEN"
 espera 1 "imagen: si no se construye, falla" subir_imagen develop FALSO_BUILD_FALLA=1
@@ -681,8 +773,9 @@ const srv = http.createServer((req, res) => {
   fs.appendFileSync(`${dir}/peticiones.log`, `${req.method} ${req.url} ${req.headers.authorization ?? "-"}\n`);
   const rutas = JSON.parse(fs.readFileSync(`${dir}/rutas.json`, "utf8"));
   const [codigo, cuerpo] = rutas[req.url.split("?")[0]] ?? [404, { message: "Not Found" }];
-  res.writeHead(codigo, { "content-type": "application/json" });
-  res.end(JSON.stringify(cuerpo));
+  // A string is sent as it is (a job's log is plain text); anything else as JSON.
+  res.writeHead(codigo, { "content-type": typeof cuerpo === "string" ? "text/plain" : "application/json" });
+  res.end(typeof cuerpo === "string" ? cuerpo : JSON.stringify(cuerpo));
 });
 srv.listen(0, "127.0.0.1", () => fs.writeFileSync(`${dir}/puerto`, String(srv.address().port)));
 FIN
@@ -781,12 +874,111 @@ printf '{"%s/branches/develop":[200,{}],"%s/actions/workflows/ci.yml/runs":[200,
 espera 0 "verde: workflow_runs que no es una lista" verde
 comprueba "se corre entero" entero
 
-# check.yml uses it only on a push to main, and only to skip work, never to turn red into green.
+# A push to develop reuses its pull request's green fast check of the very same code
+# (bin/verde-del-pr.mjs), against the same fake GitHub API. The PR's jobs say in their logs which git
+# tree they checked (unho-ci-arbol=…); the pushed commit's tree comes from the API.
+H="$(printf 'ef%.0s' $(seq 1 20))"
+ARBOL="$(printf '12%.0s' $(seq 1 20))"
+OTRO_ARBOL="$(printf '34%.0s' $(seq 1 20))"
+export H ARBOL OTRO_ARBOL
+# Like a real job log: timestamps, the step's own command line (no tree in it), then the tree.
+registro_de() { printf '2026-12-09T10:00:00.1Z ##[group]Run echo "unho-ci-arbol=$(git rev-parse HEAD^{tree})"\n2026-12-09T10:00:00.2Z unho-ci-arbol=%s\n2026-12-09T10:00:05.0Z ✓ Todo en verde.\n' "$1"; }
+rutas_pr() { # a JS object literal: what the fake API answers (keys are paths, values [code, body])
+  node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify(eval("(" + process.argv[2] + ")")))' "$API/rutas.json" "$1"
+}
+PULLS_DE_SERIE="[{number: 7, merged_at: '2026-12-09T10:01:00Z', merge_commit_sha: '$S', base: {ref: 'develop'}, head: {sha: '$H'}}]"
+pr_api() { # $1 = the PR's runs (JS array), $2 = the runs' jobs (JS object «"/actions/runs/<id>/jobs": [...]»), $3 = logs (JS object)
+  rutas_pr "{
+    '$R/commits/$S/pulls': [${CODIGO_PULLS:-200}, ${PULLS:-$PULLS_DE_SERIE}],
+    '$R/git/commits/$S': [200, {sha: '$S', tree: {sha: '$ARBOL'}}],
+    '$R/actions/workflows/ci.yml/runs': [${CODIGO_RUNS:-200}, {workflow_runs: $1}],
+    ...Object.fromEntries(Object.entries($2).map(([k, v]) => ['$R' + k, [200, {jobs: v}]])),
+    ...Object.fromEntries(Object.entries($3).map(([k, v]) => ['$R/actions/jobs/' + k + '/logs', [200, v]])),
+  }"
+}
+corrida_pr() { printf "{id: %s, head_sha: '%s', head_branch: 'feat/x', event: '%s', status: 'completed', conclusion: '%s', html_url: 'https://github.com/unho-hq/prueba/actions/runs/%s'}" "$1" "${4:-$H}" "${2:-pull_request}" "${3:-success}" "$1"; }
+RAPIDO="{id: 301, name: 'check / rápido', conclusion: 'success'}"
+BASE_PR="{id: 302, name: 'check / con base', conclusion: 'success'}"
+verde_pr() { # extra env as VAR=value arguments
+  : >"$SALIDA_VERDE" && : >"$RESUMEN" && : >"$API/peticiones.log"
+  env GH_TOKEN=token-de-prueba GITHUB_REPOSITORY=unho-hq/prueba GITHUB_API_URL="http://127.0.0.1:$(cat "$API/puerto")" \
+    COMMIT="$S" FLUJO_REF=unho-hq/prueba/.github/workflows/ci.yml@refs/heads/develop POSTGRES=false \
+    GITHUB_OUTPUT="$SALIDA_VERDE" GITHUB_STEP_SUMMARY="$RESUMEN" "$@" node "$RAIZ/bin/verde-del-pr.mjs"
+}
+del_pr() { grep -qx "origen=https://github.com/unho-hq/prueba/actions/runs/$1" "$SALIDA_VERDE" && grep -qx "ejecucion=$1" "$SALIDA_VERDE" && grep -qx "pr=7" "$SALIDA_VERDE"; }
+
+pr_api "[$(corrida_pr 21)]" "{'/actions/runs/21/jobs': [$RAPIDO]}" "{301: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde del PR: el mismo código ya pasó el rápido en su PR" verde_pr
+comprueba "da origen= con la ejecución del PR, su id y el número del PR" del_pr 21
+comprueba "el resumen dice de qué PR viene el verde y qué corre aquí" bash -c 'grep -q "Verde del PR #7, no se repite" "$0" && grep -q "actions/runs/21" "$0" && grep -q "completo\.\*" "$0"' "$RESUMEN"
+comprueba "pregunta por el PR del commit, su árbol, las ejecuciones del PR y el registro del rápido, con el token del workflow" bash -c 'grep -q "^GET /repos/unho-hq/prueba/commits/$1/pulls Bearer token-de-prueba$" "$0" && grep -q "^GET /repos/unho-hq/prueba/git/commits/$1 " "$0" && grep -q "^GET /repos/unho-hq/prueba/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$2&status=success&per_page=20 " "$0" && grep -q "^GET /repos/unho-hq/prueba/actions/jobs/301/logs " "$0"' "$API/peticiones.log" "$S" "$H"
+pr_api "[$(corrida_pr 21), $(corrida_pr 23)]" "{'/actions/runs/21/jobs': [$RAPIDO], '/actions/runs/23/jobs': [$RAPIDO]}" "{301: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde del PR: dos ejecuciones en verde del PR" verde_pr
+comprueba "se queda con la más nueva" del_pr 23
+
+pr_api "[$(corrida_pr 21)]" "{'/actions/runs/21/jobs': [$RAPIDO]}" "{301: \`$(registro_de "$OTRO_ARBOL")\`}"
+espera 0 "verde del PR: el PR probó otro código (develop cambió antes de fusionar)" verde_pr
+comprueba "no reutiliza, y dice por qué" bash -c 'grep -qx "origen=" "$0" && ! grep -q "^pr=" "$0" && grep -q "pasó el rápido sobre otro código" "$1"' "$SALIDA_VERDE" "$RESUMEN"
+pr_api "[$(corrida_pr 21)]" "{'/actions/runs/21/jobs': [$RAPIDO]}" "{301: '2026-12-09T10:00:05.0Z ✓ Todo en verde.'}"
+espera 0 "verde del PR: un CI anterior a 1.12.0 (su registro no dice el árbol)" verde_pr
+comprueba "no reutiliza, y dice por qué" bash -c 'grep -qx "origen=" "$0" && grep -q "CI anterior a 1.12.0" "$1"' "$SALIDA_VERDE" "$RESUMEN"
+pr_api "[$(corrida_pr 21)]" "{'/actions/runs/21/jobs': [$RAPIDO]}" "{301: \`$(registro_de "$OTRO_ARBOL")$(registro_de "$ARBOL")\`}"
+espera 0 "verde del PR: solo cuenta la primera línea del árbol (la del CI, antes del código del repo)" verde_pr
+comprueba "no reutiliza" entero
+
+pr_api "[$(corrida_pr 21)]" "{'/actions/runs/21/jobs': [$RAPIDO]}" "{301: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde del PR: con base, pero el PR no tiene «con base»" verde_pr POSTGRES=true
+comprueba "no reutiliza" entero
+pr_api "[$(corrida_pr 21)]" "{'/actions/runs/21/jobs': [$RAPIDO, $BASE_PR]}" "{301: \`$(registro_de "$ARBOL")\`, 302: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde del PR: con base, y el PR pasó los dos sobre el mismo código" verde_pr POSTGRES=true
+comprueba "reutiliza, y mira también el registro de «con base»" bash -c 'grep -qx "pr=7" "$0" && grep -q "^GET /repos/unho-hq/prueba/actions/jobs/302/logs " "$1"' "$SALIDA_VERDE" "$API/peticiones.log"
+pr_api "[$(corrida_pr 21)]" "{'/actions/runs/21/jobs': [$RAPIDO, $BASE_PR]}" "{301: \`$(registro_de "$ARBOL")\`, 302: \`$(registro_de "$OTRO_ARBOL")\`}"
+espera 0 "verde del PR: «con base» del PR sobre otro código" verde_pr POSTGRES=true
+comprueba "no reutiliza" entero
+pr_api "[$(corrida_pr 21)]" "{'/actions/runs/21/jobs': [{id: 301, name: 'check / rápido', conclusion: 'failure'}]}" "{301: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde del PR: el rápido del PR en rojo" verde_pr
+comprueba "no reutiliza" entero
+pr_api "[$(corrida_pr 21 push)]" "{'/actions/runs/21/jobs': [$RAPIDO]}" "{301: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde del PR: una ejecución que no es de pull request" verde_pr
+comprueba "no reutiliza" entero
+pr_api "[$(corrida_pr 21 pull_request success "$S")]" "{'/actions/runs/21/jobs': [$RAPIDO]}" "{301: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde del PR: una ejecución de otro commit (no la cabeza del PR)" verde_pr
+comprueba "no reutiliza" entero
+
+for caso in "PULLS=[]|no hay PR" \
+  "PULLS=[{number: 7, merged_at: null, merge_commit_sha: '$S', base: {ref: 'develop'}, head: {sha: '$H'}}]|el PR no está fusionado" \
+  "PULLS=[{number: 7, merged_at: '2026-12-09', merge_commit_sha: '$H', base: {ref: 'develop'}, head: {sha: '$H'}}]|el commit no es la fusión del PR" \
+  "PULLS=[{number: 7, merged_at: '2026-12-09', merge_commit_sha: '$S', base: {ref: 'main'}, head: {sha: '$H'}}]|el PR iba a main" \
+  "PULLS=[null, 3, {number: '7'}]|respuestas raras"; do
+  export "${caso%%|*}"
+  pr_api "[$(corrida_pr 21)]" "{'/actions/runs/21/jobs': [$RAPIDO]}" "{301: \`$(registro_de "$ARBOL")\`}"
+  unset PULLS
+  espera 0 "verde del PR: ${caso#*|}" verde_pr
+  comprueba "  no reutiliza, y dice que no es la fusión de un PR en develop" bash -c 'grep -qx "origen=" "$0" && grep -q "no es la fusión de un PR en \`develop\`" "$1"' "$SALIDA_VERDE" "$RESUMEN"
+done
+
+CODIGO_PULLS=403 pr_api "[$(corrida_pr 21)]" "{'/actions/runs/21/jobs': [$RAPIDO]}" "{301: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde del PR: sin «pull-requests: read» (403) no falla" verde_pr
+comprueba "se corre entero y dice qué añadir al ci.yml" bash -c 'grep -qx "origen=" "$0" && grep -q "añade \`pull-requests: read\` en \`permissions:\` del \`.github/workflows/ci.yml\`" "$1"' "$SALIDA_VERDE" "$RESUMEN"
+CODIGO_RUNS=403 pr_api "[$(corrida_pr 21)]" "{'/actions/runs/21/jobs': [$RAPIDO]}" "{301: \`$(registro_de "$ARBOL")\`}"
+espera 0 "verde del PR: sin «actions: read» (403) no falla" verde_pr
+comprueba "se corre entero y dice qué añadir al ci.yml" bash -c 'grep -qx "origen=" "$0" && grep -q "añade \`actions: read\`" "$1"' "$SALIDA_VERDE" "$RESUMEN"
+espera 0 "verde del PR: GitHub no contesta" verde_pr GITHUB_API_URL=http://127.0.0.1:9
+comprueba "se corre entero" entero
+espera 0 "verde del PR: sin saber qué workflow es" verde_pr FLUJO_REF=
+comprueba "no pregunta a GitHub y se corre entero" bash -c 'grep -qx "origen=" "$0" && [ ! -s "$1" ]' "$SALIDA_VERDE" "$API/peticiones.log"
+
+# check.yml uses them only to skip work, never to turn red into green: on a push to main the whole
+# check (develop's green), on a push to develop only rapido.* and «con base» (the PR's green).
 CHECK_YML="$RAIZ/.github/workflows/check.yml"
 comprueba "check.yml no pide permisos (hereda los del ci.yml que lo llama)" bash -c '! grep -q "^permissions:" "$0" && ! grep -q "^    permissions:" "$0"' "$CHECK_YML"
-comprueba "solo mira develop en un push a main, y se puede apagar" test "$(grep -c "if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.reutilizar" "$CHECK_YML")" = 3
-comprueba "el check y «con base» solo se saltan con un origen" bash -c 'grep -q "^        if: steps.verde.outputs.origen == .*$" "$0" && [ "$(grep -c "if: steps.verde.outputs.origen == ..\( &&\|$\)" "$0")" = 5 ] && [ "$(grep -c "if: needs.check.outputs.origen == ..\( &&\|$\)" "$0")" = 5 ]' "$CHECK_YML"
-comprueba "la plantilla de ci.yml da actions: read" bash -c 'grep -q "^  contents: read$" "$0" && grep -q "^  actions: read$" "$0"' "$RAIZ/plantilla/ci.yml"
+comprueba "solo mira develop en un push a main, y se puede apagar" test "$(grep -c "if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.reutilizar" "$CHECK_YML")" = 1
+comprueba "solo mira el PR en un push a develop, y se puede apagar" test "$(grep -c "if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && inputs.reutilizar" "$CHECK_YML")" = 1
+comprueba "los scripts se bajan para main y develop" test "$(grep -c "if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && inputs.reutilizar" "$CHECK_YML")" = 3
+comprueba "el check y «con base» solo se saltan con un origen" bash -c 'grep -q "^        if: steps.verde.outputs.origen == .*$" "$0" && [ "$(grep -c "if: steps.verde.outputs.origen == ..\( &&\|$\)" "$0")" = 6 ] && [ "$(grep -c "if: needs.check.outputs.base_hecha == ..\( &&\|$\)" "$0")" = 6 ]' "$CHECK_YML"
+comprueba "con el verde del PR corre --sin-rapido; si no, el completo" grep -q "run: bash ./check.sh \${{ github.event_name == 'pull_request' && '--rapido' || (steps.pr.outputs.origen != '' && '--sin-rapido' || '') }}" "$CHECK_YML"
+comprueba "los dos trabajos escriben su árbol justo tras su checkout" bash -c '[ "$(grep -c "echo \"unho-ci-arbol=\$(git rev-parse '"'"'HEAD^{tree}'"'"')\"" "$0")" = 2 ] && [ "$(grep -A4 "uses: actions/checkout@v5$" "$0" | grep -c "name: Árbol probado")" = 2 ]' "$CHECK_YML"
+comprueba "la plantilla de ci.yml da actions: read y pull-requests: read" bash -c 'grep -q "^  contents: read$" "$0" && grep -q "^  actions: read$" "$0" && grep -q "^  pull-requests: read$" "$0"' "$RAIZ/plantilla/ci.yml"
 
 echo "1..$n"
 if [ "$fallos" -gt 0 ]; then
