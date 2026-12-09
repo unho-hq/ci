@@ -11,6 +11,32 @@ permissions:
   contents: read
 
 jobs:
+  # GitHub parses a called workflow when the run starts, even for a job that never runs. These three
+  # jobs never run (if: false), so nothing goes to pop-os, but a workflow GitHub cannot parse makes
+  # this CI fail at once, in the pull request, before the tag v1 moves. Without them a broken
+  # check.yml (v1.12.0: an expression cut by a YAML comment) only showed up in every app's CI.
+  # tests/expresiones_yaml.py checks the same kind of mistake in tests/probar.sh, on your PC too.
+  flujo-check:
+    name: check.yml se puede leer
+    if: ${{ false }}
+    uses: ./.github/workflows/check.yml
+    with:
+      postgres: true
+
+  flujo-imagen:
+    name: imagen.yml se puede leer
+    if: ${{ false }}
+    uses: ./.github/workflows/imagen.yml
+
+  flujo-actualizar-unho:
+    name: actualizar-unho.yml se puede leer
+    if: ${{ false }}
+    # What every app's actualizar-unho.yml grants (a called workflow cannot have more).
+    permissions:
+      contents: write
+      actions: write
+    uses: ./.github/workflows/actualizar-unho.yml
+
   pruebas:
     runs-on: ubuntu-latest
     timeout-minutes: 10

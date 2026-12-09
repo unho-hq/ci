@@ -980,6 +980,22 @@ comprueba "con el verde del PR corre --sin-rapido; si no, el completo" grep -q "
 comprueba "los dos trabajos escriben su árbol justo tras su checkout" bash -c '[ "$(grep -c "echo \"unho-ci-arbol=\$(git rev-parse '"'"'HEAD^{tree}'"'"')\"" "$0")" = 2 ] && [ "$(grep -A4 "uses: actions/checkout@v5$" "$0" | grep -c "name: Árbol probado")" = 2 ]' "$CHECK_YML"
 comprueba "la plantilla de ci.yml da actions: read y pull-requests: read" bash -c 'grep -q "^  contents: read$" "$0" && grep -q "^  actions: read$" "$0" && grep -q "^  pull-requests: read$" "$0"' "$RAIZ/plantilla/ci.yml"
 
+# Every ${{ … }} is still whole once YAML has read the file (v1.12.0: a « #» cut one and no app's CI
+# could start). Needs PyYAML (GitHub's machines have it); without it, skipped.
+PY_YAML=""
+for p in python3 python; do
+  if "$p" -c "import yaml" >/dev/null 2>&1; then PY_YAML=$p; break; fi
+done
+if [ -n "$PY_YAML" ]; then
+  espera 0 "ninguna expresión \${{ }} de los workflows queda cortada por el YAML" "$PY_YAML" "$RAIZ/tests/expresiones_yaml.py" "$RAIZ"/.github/workflows/*.yml "$RAIZ"/plantilla/*.yml
+  printf 'on: push\njobs:\n  a:\n    outputs:\n      x: ${{ format('"'"'el PR #{0}'"'"', 1) }}\n' >"$TMP/cortada.yml"
+  espera 1 "una expresión cortada por « #» se detecta" "$PY_YAML" "$RAIZ/tests/expresiones_yaml.py" "$TMP/cortada.yml"
+  printf 'on: push\njobs:\n  a:\n    outputs:\n      x: "${{ format('"'"'el PR #{0}'"'"', 1) }}"\n' >"$TMP/entera.yml"
+  espera 0 "entre comillas dobles, la misma expresión está entera" "$PY_YAML" "$RAIZ/tests/expresiones_yaml.py" "$TMP/entera.yml"
+else
+  echo "# sin PyYAML en esta máquina: se salta la prueba de las expresiones (corre en el CI de este repo)"
+fi
+
 echo "1..$n"
 if [ "$fallos" -gt 0 ]; then
   echo "# $fallos fallos"
