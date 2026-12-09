@@ -100,3 +100,19 @@ jobs:
           [ "$(etiqueta "$COMMIT-main" unho.rama)" = main ] && [ "$(etiqueta "$COMMIT-main" unho.commit)" = "$COMMIT" ] || fallo "la de main construida entera no tiene sus etiquetas"
           [ "$(salida main-2.out)" = "$(digest "$COMMIT-main")" ] && [ "$(digest "$COMMIT")" = "$(digest "$COMMIT-main")" ] || fallo "la de main construida entera no da su digest o no está en <commit>"
           echo "Sin imagen de develop, main la construye entera."
+
+          # Two jobs of the same commit at once (two runners on one machine): the lock lets one build;
+          # the other waits, looks again and gives the same image. Each job writes its own files.
+          printf 'v2\n' >version.txt && printf 'FROM scratch\nENV APP_ENTORNO=produccion\nCOPY unho.yaml version.txt /\n' >Dockerfile
+          git add -A && git commit -q -m "feat: a la vez"
+          export COMMIT="$(git rev-parse HEAD)"
+          subir develop a 2>&1 | sed 's/^/[a] /' &
+          pa=$!
+          subir develop b 2>&1 | sed 's/^/[b] /' &
+          pb=$!
+          wait "$pa" || fallo "el primero de los dos a la vez ha fallado"
+          wait "$pb" || fallo "el segundo de los dos a la vez ha fallado"
+          d="$(digest "$COMMIT-develop")"
+          [ -n "$d" ] && [ "$(salida develop-a.out)" = "$d" ] && [ "$(salida develop-b.out)" = "$d" ] || fallo "los dos a la vez no dan la imagen que hay en el registro"
+          [ "$(cat develop-a.md develop-b.md | grep -c "Ya estaba en el registro")" = 1 ] || fallo "los dos a la vez han construido (o ninguno)"
+          echo "Dos a la vez: una sola construcción, los dos dan $d."
