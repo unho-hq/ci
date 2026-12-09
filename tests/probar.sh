@@ -6,6 +6,8 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 fallos=0
 n=0
+# subir-imagen must set it itself (the image tests check that every build gets it).
+unset BUILDX_NO_DEFAULT_ATTESTATIONS
 
 repo() { # new repo with one commit; $1 = name
   local d="$TMP/$1"
@@ -459,6 +461,7 @@ id_de() { # a reference (<repo>@sha256:<id>, an id or a local tag) → its id
 etiqueta_local() { grep "^$2=" "$FALSO/etiquetas/$1" 2>/dev/null | tail -1 | cut -d= -f2-; } # $1 id, $2 key
 case "$1" in
   build)
+    echo "atestaciones=${BUILDX_NO_DEFAULT_ATTESTATIONS:-}" >>"$FALSO/build-entorno.log"
     [ -n "${FALSO_BUILD_FALLA:-}" ] && exit 1
     sleep "${FALSO_BUILD_ESPERA:-0}"
     ref="" previo="" etiquetas=()
@@ -570,6 +573,7 @@ en_registro() { cat "$FALSO/registro/prueba/$1" 2>/dev/null; } # $1 = tag → it
 espera 0 "imagen: develop construye y sube <commit>-develop y <commit>" subir_imagen develop
 DEV="$(en_registro "$C-develop")"
 comprueba "las dos etiquetas son la misma imagen" bash -c '[ -n "$0" ] && [ "$0" = "$1" ]' "$DEV" "$(en_registro "$C")"
+comprueba "construye sin atestaciones por defecto (con BuildKit la imagen sigue siendo un solo manifiesto)" bash -c '[ -s "$0" ] && ! grep -vqx "atestaciones=1" "$0"' "$FALSO/build-entorno.log"
 comprueba "con las etiquetas unho.app, unho.commit y unho.rama" grep -q "^build --network host --label unho.app=prueba --label unho.commit=$C --label unho.rama=develop --label unho.arbol=$T -t 127.0.0.1:5000/prueba:$C-develop .$" "$FALSO/imagen-llamadas.log"
 comprueba "sube primero <commit> y al final la de la rama" bash -c 'grep "^push" "$0" | tr "\n" " " | grep -qx "push -q 127.0.0.1:5000/prueba:$C push -q 127.0.0.1:5000/prueba:$C-develop "' "$FALSO/imagen-llamadas.log"
 comprueba "la salida imagen= es la de la rama, por digest" bash -c 'grep -qx "imagen=127.0.0.1:5000/prueba@$1" "$0" && grep -qx "etiqueta=127.0.0.1:5000/prueba:$C-develop" "$0"' "$SALIDA_IMG" "$DEV"
@@ -758,6 +762,8 @@ IMAGEN_YML="$RAIZ/.github/workflows/imagen.yml"
 comprueba "imagen.yml y actualizar-unho.yml construyen con bin/subir-imagen" bash -c 'for f in "$0" "$1"; do grep -q "cp \"\$GITHUB_WORKSPACE/.unho-ci/bin/subir-imagen\" \"\$RUNNER_TEMP/subir-imagen\"" "$f" && grep -q "bash \"\$RUNNER_TEMP/subir-imagen\"" "$f" || exit 1; done' "$IMAGEN_YML" "$RAIZ/.github/workflows/actualizar-unho.yml"
 comprueba "ninguno sube imágenes por su cuenta ni deja .unho-ci dentro de la imagen" bash -c 'for f in "$0" "$1"; do ! grep -q "docker push" "$f" && grep -q "rm -rf \"\$GITHUB_WORKSPACE/.unho-ci\"" "$f" || exit 1; done' "$IMAGEN_YML" "$RAIZ/.github/workflows/actualizar-unho.yml"
 comprueba "imagen.yml baja unho-hq/ci y sigue dando la salida imagen" bash -c 'grep -q "repository: unho-hq/ci" "$0" && grep -q "imagen: \${{ steps.subir.outputs.imagen }}" "$0"' "$IMAGEN_YML"
+comprueba "imagen.yml corre en el runner de la etiqueta UNHO_CI_ETIQUETA_IMAGENES, y sin ella en pop-os" grep -qxF "    runs-on: [self-hosted, \"\${{ vars.UNHO_CI_ETIQUETA_IMAGENES || 'pop-os' }}\"]" "$IMAGEN_YML"
+comprueba "los checks y actualizar-unho siguen en pop-os (nunca en el runner de imágenes)" bash -c '[ "$(grep -c "runs-on:" "$0")" = "$(grep -c "^    runs-on: \[self-hosted, pop-os\]$" "$0")" ] && [ "$(grep -c "runs-on:" "$1")" = "$(grep -c "^    runs-on: \[self-hosted, pop-os\]$" "$1")" ]' "$RAIZ/.github/workflows/check.yml" "$RAIZ/.github/workflows/actualizar-unho.yml"
 comprueba "imagen.yml: reutilizar se puede apagar (de serie, encendido)" bash -c 'grep -q "UNHO_CI_REUTILIZAR: \${{ inputs.reutilizar && .si. || .no. }}" "$0" && grep -A3 "^      reutilizar:" "$0" | grep -q "default: true"' "$IMAGEN_YML"
 
 # A push to main reuses develop's green full check of the same commit (bin/verde-de-develop.mjs),
