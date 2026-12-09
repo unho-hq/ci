@@ -1,0 +1,19 @@
+# This repo's own CI only (called from ci.yml, on GitHub's machines): a reusable workflow whose
+# runs-on has the same shape as imagen.yml's, a label from an organization variable with a fallback
+# when it is not set. If GitHub stopped accepting that shape, this job would fail here before a
+# tag reaches the apps. The variable never exists, so it always runs on the fallback.
+name: prueba-etiqueta
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  etiqueta:
+    name: runs-on con variable
+    runs-on: ["${{ vars.UNHO_CI_ETIQUETA_PRUEBA_QUE_NO_EXISTE || 'ubuntu-latest' }}"]
+    timeout-minutes: 5
+    steps:
+      - run: echo "La etiqueta por variable, con su valor de reserva, funciona en un workflow reutilizable."

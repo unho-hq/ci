@@ -181,6 +181,10 @@ En pop-os buscar en la lista de imágenes tarda unos 6 s (hay más de 1 100). Co
 
 Por lo mismo, el `check` ya no hace `pnpm config set store-dir` (escribía el fichero de configuración global, compartido por todos los runners): el almacén de pnpm se da con la variable `npm_config_store_dir`.
 
+**Un runner para las imágenes (desde v1.12.1).** El trabajo `imagen` corre en el runner que tenga la etiqueta de la variable de la organización `UNHO_CI_ETIQUETA_IMAGENES` (en `pop-os`, `imagenes`: el runner `pop-os-2`, que solo hace imágenes). Sin la variable corre donde siempre, en `pop-os`, así que nada se queda esperando a un runner que no existe; borrarla es la vuelta atrás. Los checks y `actualizar-unho` siguen en `pop-os`. El runner lo monta `unho-ops` (`roles/runner`, `runbooks/runners.md`).
+
+**Sin atestaciones (desde v1.12.1).** Con BuildKit (`docker-buildx`) y el almacén de imágenes de containerd, `docker build` añade de serie una atestación de procedencia y la imagen sube como un índice (la imagen y una entrada «unknown/unknown»). Ops lee la rama, el commit y la fecha de la configuración de un solo manifiesto, así que `subir-imagen` pone `BUILDX_NO_DEFAULT_ATTESTATIONS=1`: con BuildKit o sin él, cada imagen es un solo manifiesto, como hoy. El CI de este repo lo comprueba con Docker de verdad.
+
 Si la app no está en la raíz del repo (Ops vive en `consola/`), se le pasa la carpeta:
 
 ```yaml
@@ -211,10 +215,10 @@ Mediana / máximo, en segundos. «Cola» es lo que el trabajo espera a que el ú
 
 Es **público**: así cualquier repo privado lo baja y llama a su workflow sin claves. No tiene secretos, solo los checks. Su propio CI corre en las máquinas de GitHub, nunca en `pop-os`.
 
-- `bash tests/probar.sh`: 304 pruebas (297 donde no hay `flock`, como Git Bash en Windows) con repos de usar y tirar (las de Postgres y las de la imagen, con un `docker`, un `curl` y un registro falsos que apuntan cada llamada; las de «verde de develop» y «verde del PR», con un GitHub falso que apunta cada petición).
+- `bash tests/probar.sh`: 310 pruebas (303 donde no hay `flock`, como Git Bash en Windows) con repos de usar y tirar (las de Postgres y las de la imagen, con un `docker`, un `curl` y un registro falsos que apuntan cada llamada; las de «verde de develop» y «verde del PR», con un GitHub falso que apunta cada petición).
 - Las expresiones `${{ }}` de los workflows siguen enteras tras leerlos como YAML (`tests/expresiones_yaml.py`, con PyYAML; sin él se salta). Un ` #` sin comillas empieza un comentario de YAML: en la 1.12.0 cortó una expresión de `check.yml` y el CI de ninguna app podía arrancar.
 - El CI de este repo llama a `check.yml`, `imagen.yml` y `actualizar-unho.yml` con trabajos que nunca corren (`if: false`, nada va a `pop-os`): GitHub los lee igual al empezar, así que un workflow que no se puede leer hace fallar el CI del PR antes de mover la `v1`.
-- El CI de este repo, además, arranca y borra un Postgres de verdad con Docker (en la máquina de GitHub) y comprueba que no queda ni contenedor ni volumen.
+- El CI de este repo, además, arranca y borra un Postgres de verdad con Docker (en la máquina de GitHub) y comprueba que no queda ni contenedor ni volumen; y prueba en un workflow reutilizable (`prueba-etiqueta.yml`) la forma de `runs-on` de `imagen.yml` (etiqueta por variable con valor de reserva).
 - Y construye y sube imágenes de `develop` y de `main` del mismo commit a un registro de verdad (`registry:2`, en la máquina de GitHub) con `bin/subir-imagen`, y comprueba que `main` no esconde la de `develop`, que la de `main` reutiliza las capas de la de `develop` con `unho.rama=main`, el mismo `unho.commit` y el mismo `ENV`, y que un commit que solo llega a `main` se construye entero. También, que tras un squash `develop` reutiliza la imagen del PR del mismo árbol (mismas capas y `ENV`, con su `unho.commit` y `unho.rama`).
 - Publicar: PR → merge → mover la tag `v1` (y crear `v1.x.y`).
 

@@ -37,6 +37,11 @@ jobs:
       actions: write
     uses: ./.github/workflows/actualizar-unho.yml
 
+  etiqueta:
+    # imagen.yml picks its runner from an organization variable (with a fallback): the same shape,
+    # tried for real here.
+    uses: ./.github/workflows/prueba-etiqueta.yml
+
   pruebas:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -105,6 +110,13 @@ jobs:
           [ "$(etiqueta "$COMMIT-develop" unho.rama)" = develop ] && [ "$(etiqueta "$COMMIT-main" unho.rama)" = main ] && [ "$(etiqueta "$COMMIT" unho.rama)" = main ] || fallo "las etiquetas unho.rama no cuadran"
           [ "$(docker image inspect --format '{{index .RepoDigests 0}}' "127.0.0.1:5000/prueba:$COMMIT-develop")" = "127.0.0.1:5000/prueba@$dev" ] || fallo "docker y el registro no dan el mismo digest"
           echo "main no esconde la imagen de develop del mismo commit: $dev (develop) y $main (main)."
+          # BuildKit (this machine has docker-buildx) would make it an index with a provenance entry;
+          # subir-imagen turns that off so Ops can read the image's labels from one manifest.
+          tipo="$(curl -sf -H "Accept: $acepta" "$r/manifests/$COMMIT-develop" | jq -r .mediaType)"
+          case "$tipo" in
+            application/vnd.oci.image.manifest.v1+json | application/vnd.docker.distribution.manifest.v2+json) echo "Un solo manifiesto ($tipo), sin atestaciones." ;;
+            *) fallo "la imagen es $tipo, no un solo manifiesto (¿atestaciones de BuildKit?)" ;;
+          esac
 
           # main reused develop's image instead of building it again.
           cat "$out/main-1.md"

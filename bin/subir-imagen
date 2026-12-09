@@ -121,6 +121,13 @@ fi
 # Docker never gets the lock's descriptor (a helper it leaves behind must not keep the lock).
 docker_() { "$DOCKER" "$@" 9<&-; }
 
+# With BuildKit (docker-buildx installed) and the containerd image store, `docker build` adds a
+# provenance attestation by default, so the pushed image becomes an index (the image plus an
+# «unknown/unknown» entry). Ops reads an image's branch, commit and date from a single manifest's
+# config: keep images single manifests, as the classic builder makes them. The classic builder
+# ignores this variable.
+export BUILDX_NO_DEFAULT_ATTESTATIONS=1
+
 ACEPTA="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
 cabeceras="$(mktemp)"
 trap 'rm -f "$cabeceras"' EXIT

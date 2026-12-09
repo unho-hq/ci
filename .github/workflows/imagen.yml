@@ -29,7 +29,11 @@ permissions:
 jobs:
   imagen:
     name: imagen
-    runs-on: [self-hosted, pop-os]
+    # One runner for checks, one for images (pop-os, unho-ops roles/runner): the organization
+    # variable UNHO_CI_ETIQUETA_IMAGENES names the label of the runner that builds images
+    # (imagenes). Unset, the job runs where it always did (pop-os), so nothing waits for a runner
+    # that is not there; deleting the variable is the way back.
+    runs-on: [self-hosted, "${{ vars.UNHO_CI_ETIQUETA_IMAGENES || 'pop-os' }}"]
     timeout-minutes: 20
     outputs:
       imagen: ${{ steps.subir.outputs.imagen }}
