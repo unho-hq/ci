@@ -30,6 +30,14 @@ on:
 permissions:
   contents: read
 
+# On a pull request a new push cancels the image of the push before: nobody previews that one any more,
+# and the runner is one for every app. On develop and main every commit keeps its image (Ops deploys it
+# by its digest), so each has a group of its own: in a shared one, a waiting run is dropped when another
+# arrives, even without cancel-in-progress.
+concurrency:
+  group: imagen-${{ github.repository }}-${{ inputs.directorio }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   imagen:
     name: imagen
